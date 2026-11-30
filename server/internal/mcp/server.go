@@ -13,6 +13,10 @@ import (
 
 const DefaultProtocolVersion = "2025-06-18"
 
+const ReadOnlyInstructions = "Warden is an action-level authorization platform. This adapter is read-only by default: use warden_list_resources and warden_list_resource_actions to discover targets, then warden_get_execution / warden_wait_execution to read execution status. No write, approval or raw shell/SQL tools are exposed."
+
+const WriteInstructions = "Warden is an action-level authorization platform. Read tools discover resources and actions. warden_request_action submits a structured action subject to policy and human approval; it never approves anything itself. Use the returned execution ID and approval_url, then warden_get_execution / warden_wait_execution for status. No raw shell/SQL tools are exposed."
+
 var supportedProtocolVersions = map[string]bool{
 	"2024-11-05": true,
 	"2025-03-26": true,
@@ -72,8 +76,6 @@ func NewServer(name, version, instructions string, tools []Tool, in io.Reader, o
 func (s *Server) Run(ctx context.Context) error {
 	scanner := bufio.NewScanner(s.In)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	encoder := json.NewEncoder(s.Out)
-	encoder.SetEscapeHTML(false)
 
 	for scanner.Scan() {
 		select {
@@ -86,11 +88,14 @@ func (s *Server) Run(ctx context.Context) error {
 		if line == "" {
 			continue
 		}
-		response := s.handleLine(ctx, []byte(line))
-		if response == nil {
+		response, err := s.Process(ctx, []byte(line))
+		if err != nil {
+			return err
+		}
+		if len(response) == 0 {
 			continue
 		}
-		if err := encoder.Encode(response); err != nil {
+		if _, err := s.Out.Write(append(response, '\n')); err != nil {
 			return fmt.Errorf("write stdout: %w", err)
 		}
 	}
@@ -98,6 +103,24 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("read stdin: %w", err)
 	}
 	return nil
+}
+
+// Process handles one JSON-RPC message and returns its encoded response, or nil
+// for notifications. It is shared by the stdio and HTTP transports.
+func (s *Server) Process(ctx context.Context, message []byte) ([]byte, error) {
+	response := s.handleLine(ctx, message)
+	if response == nil {
+		return nil, nil
+	}
+	payload, err := json.Marshal(response)
+	if err != nil {
+		return nil, fmt.Errorf("encode response: %w", err)
+	}
+	return payload, nil
+}
+
+func IsSupportedProtocolVersion(version string) bool {
+	return supportedProtocolVersions[strings.TrimSpace(version)]
 }
 
 func (s *Server) handleLine(ctx context.Context, line []byte) *rpcResponse {

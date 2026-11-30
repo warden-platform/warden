@@ -122,6 +122,21 @@ Compose 通过 `docker compose --env-file .env -f deploy/docker-compose.yaml ...
 | `WARDEN_ENABLE_LEGACY_DISPATCH_RESULT` | `false` | 兼容不回传 dispatch token 的旧 Connector |
 | `WARDEN_SA_DIR` | 空（用 InCluster 配置） | K8s Connector 本地覆盖 ServiceAccount 目录；与 `KUBERNETES_SERVICE_HOST/PORT` 配合 |
 
+### MCP Remote
+
+MCP 配置为纯环境变量，没有 `config.yaml` 字段；完整工具与安全契约见 [mcp.md](mcp.md)。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `WARDEN_MCP_ENABLED` | `false` | 注册 `POST /api/v1/mcp`（Streamable HTTP，JSON 响应，无 SSE）；默认关闭 |
+| `WARDEN_MCP_ALLOW_WRITES` | `false` | 暴露 `warden_request_action` / `warden_cancel_execution`；仍需写 Scope，审批仍在 Admin Web |
+| `WARDEN_MCP_MAX_WAIT_SECONDS` | `60` | `warden_wait_execution` 的有界等待上限 |
+| `WARDEN_MCP_TIMEOUT_SECONDS` | `30` | 控制面回调自身 REST API 的超时 |
+| `WARDEN_MCP_RATE_LIMIT_READ` | `60` | 每 Principal 每分钟读请求上限；单实例内存计数，多副本为 N× |
+| `WARDEN_MCP_RATE_LIMIT_WRITE` | `10` | 每 Principal 每分钟写请求上限；单实例内存计数，多副本为 N× |
+
+`WARDEN_PUBLIC_CONTROL_URL` 同时用于 MCP 回环 API 基地址与审批链接；为空时回环固定到 `127.0.0.1:<WARDEN_PORT>/api/v1`，审批链接退化到请求 origin。
+
 ### 策略决策
 
 | 变量 | 默认值 | 说明 |

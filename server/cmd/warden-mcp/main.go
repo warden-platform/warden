@@ -14,10 +14,6 @@ import (
 
 const version = "0.2.0"
 
-const readOnlyInstructions = "Warden is an action-level authorization platform. This adapter is read-only by default: use warden_list_resources and warden_list_resource_actions to discover targets, then warden_get_execution / warden_wait_execution to read execution status. No write, approval or raw shell/SQL tools are exposed."
-
-const writeInstructions = "Warden is an action-level authorization platform. Read tools discover resources and actions. warden_request_action submits a structured action subject to policy and human approval; it never approves anything itself. Use the returned execution ID and approval_url, then warden_get_execution / warden_wait_execution for status. No raw shell/SQL tools are exposed."
-
 func main() {
 	logger := log.New(os.Stderr, "warden-mcp: ", 0)
 
@@ -53,9 +49,9 @@ func main() {
 		logger.Println("当前 API Key 没有资源或执行读取 Scope，MCP 工具列表为空")
 	}
 
-	instructions := readOnlyInstructions
+	instructions := mcp.ReadOnlyInstructions
 	if allowWrites {
-		instructions = writeInstructions
+		instructions = mcp.WriteInstructions
 	}
 
 	server := mcp.NewServer("warden-mcp", version, instructions, tools, os.Stdin, os.Stdout, logger)

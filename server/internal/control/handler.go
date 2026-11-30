@@ -466,6 +466,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	protected.HandleFunc("GET /api/v1/database/query-templates/publish-requests", RequireTenantAdmin(h.ListTemplatePublishRequests))
 	protected.HandleFunc("POST /api/v1/database/query-templates/{id}/publish-requests/{requestId}/approve", RequireTenantAdmin(h.ApproveTemplatePublish))
 	protected.HandleFunc("POST /api/v1/database/query-templates/{id}/publish-requests/{requestId}/reject", RequireTenantAdmin(h.RejectTemplatePublish))
+	if endpoint := newMCPEndpoint(); endpoint != nil {
+		protected.HandleFunc("POST /api/v1/mcp", endpoint.Handle)
+		protected.HandleFunc("GET /api/v1/mcp", endpoint.MethodNotAllowed)
+		protected.HandleFunc("DELETE /api/v1/mcp", endpoint.MethodNotAllowed)
+	}
 	mux.Handle("/api/v1/", IdentityAuthMiddleware(h.authenticate, h.tenantOverride(h.authorizationAuditMiddleware(protected))))
 }
 
