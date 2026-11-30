@@ -2,7 +2,7 @@
 
 > **面向**：要给外部 Agent / MCP 客户端接 Warden 的维护者、集成方与安全评审者。
 > **读完你能**：判断 MCP 该做什么、不该做什么，知道首期工具契约、审批语义、安全边界和落地顺序。
-> **状态**：设计稿（2026-11-26）。P1 只读与 P2 写闭环已在 `server/cmd/warden-mcp` 实现（尚未发布）；写工具默认关闭，Remote MCP 仍为设计。
+> **状态**：设计稿（2026-11-26）。P1 只读、P2 写闭环与 P3 Remote MCP（API Key + JSON 响应）已实现（尚未发布）；写工具默认关闭；OAuth/SSE/notifications 仍未实现。
 > **相关**：[architecture](architecture.md#roadmap) · [api](api.md#execution) · [authorization](authorization.md) · [guides · 接入](guides.md#onboarding)
 
 ## 1. 背景与目标
@@ -45,7 +45,7 @@ Warden 已经提供面向外部 Agent 的 REST API：Agent 用独立 API Key 查
 | 层 | 形态 | 适用场景 | 优先级 |
 |---|---|---|---|
 | 第一层 | `warden-mcp` stdio 适配器 | 本地 Claude Desktop / Claude Code / Cursor；快速验证工具契约 | **先做** |
-| 第二层 | 控制面内置 Remote MCP（Streamable HTTP） | 多租户托管、远程 Agent、集中审计 | 验证后做 |
+| 第二层 | 控制面内置 Remote MCP（Streamable HTTP） | 多租户托管、远程 Agent、集中审计 | P3 已实现（API Key；OAuth/SSE 未实现） |
 
 ```mermaid
 flowchart LR
@@ -113,14 +113,17 @@ flowchart LR
 - 适配器用现有 `Authorization: Bearer` 调用 REST，不引入第二套身份；
 - 默认写工具关闭，只读工具可直接使用。
 
-### 4.2 后续：Remote MCP
+### 4.2 Remote MCP（P3 已实现）
 
-- 路径：`/api/v1/mcp`，复用现有 `/api` 反向代理与 TLS 终结，不新增外网路径；
-- 传输：MCP Streamable HTTP；
-- 认证：`Authorization: Bearer <agent-api-key>`，租户与 Scope 由该 Key 解析；
+- 路径：`POST /api/v1/mcp`，复用现有 `/api` 反向代理与 TLS 终结，不新增外网路径；`GET` / `DELETE` 返回 405（未提供 SSE 流）；
+- 传输：MCP Streamable HTTP，单请求与 JSON-RPC batch 均支持；通知返回 202；
+- 认证：`Authorization: Bearer <agent-api-key>`，租户与 Scope 由该 Key 解析；Cookie 会话不可用于 Remote MCP；
+- 无状态：不返回 `Mcp-Session-Id`，每次 POST 重新认证并按 capabilities 重建工具列表；
 - 不新增「tenant_id」工具参数，避免客户端伪造租户；
-- 远程 MCP 客户端若只支持 OAuth，后续再评估 OAuth 2.1 适配；首期 API Key 更务实；
-- 远程端点默认关闭，用配置显式启用。
+- 可选 `MCP-Protocol-Version` 请求头会校验；响应为 `application/json`；
+- 每 Principal 每分钟读/写限流（单实例内存计数，多副本为 N×）；
+- 默认关闭，`WARDEN_MCP_ENABLED=true` 才注册路由；
+- 远程 MCP 客户端若只支持 OAuth，后续再评估 OAuth 2.1 适配；当前 API Key + 自定义 Header 是首期契约。
 
 ## 5. 工具契约
 
@@ -346,12 +349,15 @@ go -C server build -o bin/warden-mcp ./cmd/warden-mcp
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `WARDEN_MCP_ENABLED` | `false` | 是否启用 `/api/v1/mcp` |
+| `WARDEN_MCP_ENABLED` | `false` | 是否注册 `POST /api/v1/mcp` |
 | `WARDEN_MCP_ALLOW_WRITES` | `false` | 是否暴露写工具 |
-| `WARDEN_MCP_RATE_LIMIT_READ` | 待定 | 按 Principal 的读工具限流 |
-| `WARDEN_MCP_RATE_LIMIT_WRITE` | 待定 | 写工具限流 |
+| `WARDEN_MCP_MAX_WAIT_SECONDS` | `60` | `wait_execution` 上限 |
+| `WARDEN_MCP_TIMEOUT_SECONDS` | `30` | 控制面回调自身 REST API 的超时 |
+| `WARDEN_MCP_RATE_LIMIT_READ` | `60` | 每 Principal 每分钟读请求上限（每实例） |
+| `WARDEN_MCP_RATE_LIMIT_WRITE` | `10` | 每 Principal 每分钟写请求上限（每实例） |
+| `WARDEN_PUBLIC_CONTROL_URL` | 空 | 用于回环 API 与审批链接；为空时 API 回环固定到 `127.0.0.1:<WARDEN_PORT>/api/v1`，审批链接退化到请求 origin |
 
-首期与第二阶段不新增数据库迁移；若第三阶段需要独立的 MCP 审计通道字段，再单独评估迁移与 `audit_events.action` 枚举影响。
+MCP 配置目前是**纯环境变量**，没有 `config.yaml` 字段。P1–P3 均不新增数据库迁移；若后续需要独立的 MCP 审计通道字段，再单独评估迁移与 `audit_events.action` 枚举影响。
 
 ## 10. 分阶段落地
 
@@ -360,9 +366,9 @@ go -C server build -o bin/warden-mcp ./cmd/warden-mcp
 | P0 设计 | 本文；工具契约与安全边界；文档索引 | 已完成（本文已合入） |
 | P1 只读 stdio | `server/cmd/warden-mcp` + `server/internal/mcp`：资源/动作发现、`get_execution`、`wait_execution`；无写工具 | 已实现（待发布）：MCP handshake、Scope 过滤、结果脱敏、等待轮询已有测试 |
 | P2 写闭环 | `request_action`、`cancel_execution`；审批链接；幂等；审计 `source=mcp`；写开关 | 已实现（待发布）：写工具默认关闭，审批链接、幂等头与 `externalContext.source=mcp` 已有测试 |
-| P3 Remote MCP | `/api/v1/mcp` Streamable HTTP；Bearer Key；限流；租户隔离；可选 OAuth/通知 | 多租户负向测试；远程客户端接入；限流与降级可控 |
+| P3 Remote MCP | `/api/v1/mcp` Streamable HTTP；Bearer Key；限流；租户隔离；可选 OAuth/通知 | 已实现（待发布）：JSON 单请求/批处理、Bearer、无状态、按 Principal 限流、协议版本校验已有测试；OAuth/SSE/notifications 未实现 |
 
-P1/P2 复用 AI 助手的只读查询函数与现有 Scope 校验，不另写一套查询逻辑。
+P1/P2/P3 复用同一份 `internal/mcp` 工具与 Scope 校验，不另写一套查询逻辑。
 
 ## 11. 测试与验收
 
@@ -376,8 +382,8 @@ P1/P2 复用 AI 助手的只读查询函数与现有 Scope 校验，不另写一
 
 ## 12. 开放问题
 
-1. 远程 MCP 的认证：API Key 先行，还是直接做 OAuth 2.1？取决于目标客户端支持矩阵。
-2. 审批等待：继续轮询 `wait_execution`，还是在 Remote MCP 支持后使用 notifications？
+1. 远程 MCP 的认证：API Key 已实现；OAuth 2.1 仍未实现，取决于目标客户端支持矩阵。
+2. 审批等待：当前使用轮询 `wait_execution`；Remote MCP 的 SSE/notifications 尚未实现。
 3. MCP 来源审计：`externalContext.source=mcp` + 生成关联 ID 是否足够，是否需要独立 `channel` 字段？
 4. 是否为高频动作提供少量策展高层工具，而不是永远只有通用 `request_action`？
 5. MCP resources / prompts 何时引入：资源目录作为 resources、运维手册作为 prompts？
@@ -392,4 +398,4 @@ P1/P2 复用 AI 助手的只读查询函数与现有 Scope 校验，不另写一
 
 ## 14. 状态与下一步
 
-当前状态：**P1 只读与 P2 写闭环已实现（未发布）**；P3 Remote MCP 未实现。写工具默认关闭，且仍受 Scope 与人工审批约束。下一步是 P3（Remote MCP / OAuth / notifications）与发布分发。
+当前状态：**P1 只读、P2 写闭环与 P3 Remote MCP（API Key）已实现（未发布）**；OAuth/SSE/notifications 未实现。写工具默认关闭，且仍受 Scope 与人工审批约束。下一步是 OAuth/SSE/notifications 与发布分发。

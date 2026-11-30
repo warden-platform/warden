@@ -720,6 +720,20 @@ Connector 签名协议属于内部协议。外部客户端不应模拟该接口�
 | GET | `/downloads/warden-linux-helper-linux/{arch}` | Linux Helper |
 | GET | `/downloads/warden-operator-chart.tgz` | Operator Helm Chart |
 
+## Remote MCP
+
+`WARDEN_MCP_ENABLED=true` 时额外注册 MCP Streamable HTTP 端点：
+
+| 方法 | 路径 | 认证 | 说明 |
+|---|---|---|---|
+| POST | `/api/v1/mcp` | Bearer Agent Key | MCP JSON-RPC（单请求或 batch）；通知返回 202；无 SSE 流 |
+| GET / DELETE | `/api/v1/mcp` | Bearer Agent Key | 返回 405；当前不提供 server→client SSE 与 session 终止 |
+
+- 无状态：不返回 `Mcp-Session-Id`，每次 POST 重新认证并按 Principal capabilities 过滤工具；
+- `MCP-Protocol-Version` 请求头会校验；支持的版本在 `internal/mcp` 中锁定；
+- 只读与写工具清单、审批语义、限流见 [mcp.md](mcp.md)；
+- 写工具默认关闭，且没有 approve/reject 工具；审批仍在 Admin Web。
+
 ## 维护规则
 
 修改 `RegisterRoutes`、Scope、请求字段或错误语义时，必须同步更新本文档。接口兼容性以实际 Handler 和自动化测试为最终依据。

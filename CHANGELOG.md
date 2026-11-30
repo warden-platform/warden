@@ -8,13 +8,14 @@
 ### 变更
 
 - **MCP stdio 适配器（P1+P2）**：新增 `server/cmd/warden-mcp` 与 `server/internal/mcp`，提供资源/动作发现、执行查询/有界等待，以及 **默认关闭** 的可选写工具 `request_action` / `cancel_execution`；写工具仍受 Scope、策略与人工审批约束，返回 Admin Web 审批链接；写请求带幂等键与 `externalContext.source=mcp`，无 approve/reject 工具。`make server-build` 产出 `server/bin/warden-mcp`。尚未发布。
+- **Remote MCP（P3）**：控制面新增可选 `POST /api/v1/mcp`（Streamable HTTP，JSON 单请求/batch），Bearer Agent Key、无状态、按 Principal 限流、复用同一套工具与 Scope 校验；`WARDEN_MCP_ENABLED=true` 才注册，默认关闭；当前无 OAuth/SSE/notifications。尚未发布。
 - **部署脚本自更新**：维护者发布流水线新增内部 `warden-deploy` 小镜像（`scripts/Dockerfile.deployer`），只承载部署脚本，**不进入服务镜像、不影响自行构建镜像的开源使用者**；`warden-deploy` 拉取该版本镜像后校验并原子替换宿主安装副本、重载执行，后续脚本变更不再需要人工 SSH 安装（首次引导版本仍需人工安装一次）。
 - **Gitee 自动同步**：master 前进后由 `sync-gitee.yml` 自动快进同步；GitHub Release 发布后推送对应 tag 并创建 Gitee 发行版（正文一致，不搬附件）；只做普通 push、绝不 force；仅上游仓库执行，fork 跳过；需要 `GITEE_USERNAME` / `GITEE_TOKEN` Secrets。
 
 ### 部署注意
 
 - 自更新只在通过 `/usr/local/bin/warden-deploy` 以 root 调用时生效；目标版本没有内部脚本镜像（如 v0.4.3）时继续使用当前脚本。
-- MCP 是本地 stdio 二进制，不进入控制面镜像；按 [docs/mcp.md](docs/mcp.md) §9.1 构建并配置 MCP 客户端。写工具默认关闭，需显式 `WARDEN_MCP_ALLOW_WRITES=true` 且 Key 具备写 Scope；Remote MCP 尚未实现。
+- MCP stdio 是本地二进制，不进入控制面镜像；按 [docs/mcp.md](docs/mcp.md) §9.1 构建。Remote MCP 需显式 `WARDEN_MCP_ENABLED=true`，且生产建议配置 `WARDEN_PUBLIC_CONTROL_URL` 以保证回环 API 与审批链接正确；写工具统一默认关闭，需 `WARDEN_MCP_ALLOW_WRITES=true` 且 Key 具备写 Scope。
 - 未配置 Gitee Secrets 时同步 workflow 打印 warning 并跳过；配置后可用 `workflow_dispatch` 手动验证。镜像发布与生产部署 workflow 也只在上游仓库执行。
 
 ## [0.4.3] - 2026-11-25
