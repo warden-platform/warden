@@ -7,13 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestListResourcesFiltersAndOmitsMetadata(t *testing.T) {
-	client, capabilities := newFakeWarden(t, []string{scopeResourcesRead, scopeExecutionRead})
+	client, capabilities, _ := newFakeWarden(t, []string{scopeResourcesRead, scopeExecutionRead})
 	tools := ReadOnlyTools(client, capabilities, 5*time.Second)
 	tool := findToolByName(t, tools, "warden_list_resources")
 
@@ -41,7 +42,7 @@ func TestListResourcesFiltersAndOmitsMetadata(t *testing.T) {
 }
 
 func TestListResourceActionsReturnsSchema(t *testing.T) {
-	client, capabilities := newFakeWarden(t, []string{scopeResourcesRead, scopeExecutionRead})
+	client, capabilities, _ := newFakeWarden(t, []string{scopeResourcesRead, scopeExecutionRead})
 	tools := ReadOnlyTools(client, capabilities, 5*time.Second)
 	tool := findToolByName(t, tools, "warden_list_resource_actions")
 
@@ -64,7 +65,7 @@ func TestListResourceActionsReturnsSchema(t *testing.T) {
 }
 
 func TestGetExecutionAndWaitExecution(t *testing.T) {
-	client, capabilities := newFakeWarden(t, []string{scopeResourcesRead, scopeExecutionRead})
+	client, capabilities, _ := newFakeWarden(t, []string{scopeResourcesRead, scopeExecutionRead})
 	tools := ReadOnlyTools(client, capabilities, 5*time.Second)
 
 	get := findToolByName(t, tools, "warden_get_execution")
@@ -89,7 +90,7 @@ func TestGetExecutionAndWaitExecution(t *testing.T) {
 }
 
 func TestCapabilityFilteringAndValidation(t *testing.T) {
-	client, _ := newFakeWarden(t, []string{scopeResourcesRead})
+	client, _, _ := newFakeWarden(t, []string{scopeResourcesRead})
 	resourceTools := ReadOnlyTools(client, []string{scopeResourcesRead}, 5*time.Second)
 	if len(resourceTools) != 2 {
 		t.Fatalf("resource-only capabilities exposed %d tools, want 2", len(resourceTools))
@@ -122,7 +123,7 @@ func TestCapabilityFilteringAndValidation(t *testing.T) {
 }
 
 func TestAPIErrorIsMappedToToolError(t *testing.T) {
-	client, capabilities := newFakeWarden(t, []string{scopeResourcesRead})
+	client, capabilities, _ := newFakeWarden(t, []string{scopeResourcesRead})
 	tools := ReadOnlyTools(client, capabilities, 5*time.Second)
 	tool := findToolByName(t, tools, "warden_list_resource_actions")
 
@@ -139,9 +140,156 @@ func TestAPIErrorIsMappedToToolError(t *testing.T) {
 	}
 }
 
-func newFakeWarden(t *testing.T, capabilities []string) (*Client, []string) {
+func TestWriteToolVisibility(t *testing.T) {
+	client, _, _ := newFakeWarden(t, nil)
+	allCapabilities := []string{scopeResourcesRead, scopeExecutionRead, scopeExecutionCreate, scopeExecutionCancel}
+
+	withWrites := Tools(client, allCapabilities, 5*time.Second, true, "https://warden.example.com")
+	if len(withWrites) != 6 {
+		t.Fatalf("write-enabled tools = %d, want 6", len(withWrites))
+	}
+	for _, name := range []string{"warden_request_action", "warden_cancel_execution"} {
+		findToolByName(t, withWrites, name)
+	}
+
+	withoutWrites := Tools(client, allCapabilities, 5*time.Second, false, "https://warden.example.com")
+	if len(withoutWrites) != 4 {
+		t.Fatalf("write-disabled tools = %d, want 4", len(withoutWrites))
+	}
+	for _, tool := range withoutWrites {
+		if strings.Contains(tool.Name, "request") || strings.Contains(tool.Name, "cancel") {
+			t.Errorf("write tool exposed while disabled: %s", tool.Name)
+		}
+	}
+
+	createOnly := Tools(client, []string{scopeExecutionCreate}, 5*time.Second, true, "")
+	if len(createOnly) != 1 || createOnly[0].Name != "warden_request_action" {
+		t.Fatalf("create-only tools = %+v", createOnly)
+	}
+	cancelOnly := Tools(client, []string{scopeExecutionCancel}, 5*time.Second, true, "")
+	if len(cancelOnly) != 1 || cancelOnly[0].Name != "warden_cancel_execution" {
+		t.Fatalf("cancel-only tools = %+v", cancelOnly)
+	}
+}
+
+func TestRequestActionMapsAuditAndIdempotency(t *testing.T) {
+	client, capabilities, capture := newFakeWarden(t, []string{scopeResourcesRead, scopeExecutionCreate})
+	tools := Tools(client, capabilities, 5*time.Second, true, "https://warden.example.com/")
+	tool := findToolByName(t, tools, "warden_request_action")
+
+	result, err := tool.Handler(context.Background(), map[string]any{
+		"resource_id":     " res-1 ",
+		"action":          "deployment.update_image",
+		"action_version":  2,
+		"parameters":      map[string]any{"image": "registry.example.com/checkout:1.8.3"},
+		"reason":          " release ",
+		"idempotency_key": "idem-1",
+	})
+	if err != nil {
+		t.Fatalf("request action: %v", err)
+	}
+	payload := toolPayload(t, result)
+	if payload["status"] != "WAITING_APPROVAL" || payload["terminal"] != false {
+		t.Errorf("unexpected request summary: %v", payload)
+	}
+	if payload["approval_url"] != "https://warden.example.com/approvals" {
+		t.Errorf("approval_url = %v", payload["approval_url"])
+	}
+	if payload["poll_after_seconds"] != float64(5) {
+		t.Errorf("poll_after_seconds = %v", payload["poll_after_seconds"])
+	}
+
+	body, idempotencyKey, _ := capture.snapshot()
+	if idempotencyKey != "idem-1" {
+		t.Errorf("Idempotency-Key = %q", idempotencyKey)
+	}
+	if body["resourceId"] != "res-1" || body["actionVersion"] != float64(2) || body["reason"] != "release" {
+		t.Errorf("unexpected request body: %v", body)
+	}
+	externalContext, ok := body["externalContext"].(map[string]any)
+	if !ok || externalContext["source"] != "mcp" {
+		t.Fatalf("externalContext = %v", body["externalContext"])
+	}
+	if taskID, _ := externalContext["taskId"].(string); !strings.HasPrefix(taskID, "mcp-") {
+		t.Errorf("taskId = %v", externalContext["taskId"])
+	}
+	if traceID, _ := body["traceId"].(string); !strings.HasPrefix(traceID, "trace-") {
+		t.Errorf("traceId = %v", body["traceId"])
+	}
+
+	if _, err := tool.Handler(context.Background(), map[string]any{
+		"resource_id": "res-1", "action": "deployment.update_image", "action_version": 2,
+		"parameters": map[string]any{}, "reason": "release",
+	}); err == nil {
+		t.Fatal("expected idempotency_key validation error")
+	}
+	if _, err := tool.Handler(context.Background(), map[string]any{
+		"resource_id": "res-1", "action": "deployment.update_image", "action_version": 0,
+		"parameters": map[string]any{}, "reason": "release", "idempotency_key": "idem-2",
+	}); err == nil {
+		t.Fatal("expected action_version validation error")
+	}
+}
+
+func TestCorrelationIDIsDeterministic(t *testing.T) {
+	first := correlationIDFromKey("mcp", "idem-1")
+	second := correlationIDFromKey("mcp", "idem-1")
+	if first != second {
+		t.Fatalf("same idempotency key produced different IDs: %s vs %s", first, second)
+	}
+	if first == correlationIDFromKey("mcp", "idem-2") {
+		t.Fatal("different idempotency keys produced the same ID")
+	}
+	if !strings.HasPrefix(first, "mcp-") || len(first) > 255 {
+		t.Fatalf("unexpected correlation ID: %s", first)
+	}
+}
+
+func TestCancelExecution(t *testing.T) {
+	client, capabilities, capture := newFakeWarden(t, []string{scopeExecutionCancel})
+	tools := Tools(client, capabilities, 5*time.Second, true, "")
+	tool := findToolByName(t, tools, "warden_cancel_execution")
+
+	result, err := tool.Handler(context.Background(), map[string]any{"execution_id": "exec-write-1"})
+	if err != nil {
+		t.Fatalf("cancel execution: %v", err)
+	}
+	payload := toolPayload(t, result)
+	if payload["status"] != "CANCELLED" || payload["terminal"] != true {
+		t.Errorf("unexpected cancel summary: %v", payload)
+	}
+	_, _, cancelCalls := capture.snapshot()
+	if cancelCalls != 1 {
+		t.Errorf("cancel calls = %d, want 1", cancelCalls)
+	}
+
+	_, err = tool.Handler(context.Background(), map[string]any{"execution_id": "dispatched"})
+	if err == nil {
+		t.Fatal("expected cancel conflict")
+	}
+	var toolErr *ToolError
+	if !errors.As(err, &toolErr) || toolErr.Code != "EXECUTION_NOT_CANCELABLE" {
+		t.Fatalf("unexpected cancel error: %v", err)
+	}
+}
+
+type fakeCapture struct {
+	mu             sync.Mutex
+	createBody     map[string]any
+	idempotencyKey string
+	cancelCalls    int
+}
+
+func (c *fakeCapture) snapshot() (map[string]any, string, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.createBody, c.idempotencyKey, c.cancelCalls
+}
+
+func newFakeWarden(t *testing.T, capabilities []string) (*Client, []string, *fakeCapture) {
 	t.Helper()
 	var waitCalls int32
+	capture := &fakeCapture{}
 
 	auth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +351,36 @@ func newFakeWarden(t *testing.T, capabilities []string) (*Client, []string) {
 			"createdAt": "2026-11-26T00:00:00Z", "updatedAt": "2026-11-26T00:00:00Z",
 		})
 	}))
+	mux.HandleFunc("/executions", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "METHOD_NOT_ALLOWED", "message": "post only"})
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		capture.mu.Lock()
+		capture.createBody = body
+		capture.idempotencyKey = r.Header.Get("Idempotency-Key")
+		capture.mu.Unlock()
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"id": "exec-write-1", "status": "WAITING_APPROVAL", "actionName": "deployment.update_image",
+			"resourceId": "res-1", "resourceName": "alpha-deployment", "resourceType": "kubernetes.deployment",
+			"traceId": "trace-write", "createdAt": "2026-11-26T00:00:00Z", "updatedAt": "2026-11-26T00:00:00Z",
+		})
+	}))
+	mux.HandleFunc("/executions/exec-write-1/cancel", auth(func(w http.ResponseWriter, r *http.Request) {
+		capture.mu.Lock()
+		capture.cancelCalls++
+		capture.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "exec-write-1", "status": "CANCELLED", "actionName": "deployment.update_image",
+			"resourceId": "res-1", "traceId": "trace-write",
+			"createdAt": "2026-11-26T00:00:00Z", "updatedAt": "2026-11-26T00:00:00Z",
+		})
+	}))
+	mux.HandleFunc("/executions/dispatched/cancel", auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "EXECUTION_NOT_CANCELABLE", "message": "执行已派发或已结束，无法取消"})
+	}))
 
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
@@ -212,7 +390,7 @@ func newFakeWarden(t *testing.T, capabilities []string) (*Client, []string) {
 		t.Fatalf("new client: %v", err)
 	}
 	client.SetPollInterval(10 * time.Millisecond)
-	return client, capabilities
+	return client, capabilities, capture
 }
 
 func findToolByName(t *testing.T, tools []Tool, name string) Tool {

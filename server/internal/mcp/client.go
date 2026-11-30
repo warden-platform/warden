@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -25,7 +26,7 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("warden api %d %s: %s", e.Status, e.Code, e.Message)
 }
 
-// Client is a minimal read-only Warden REST client used by the MCP adapter.
+// Client is a minimal Warden REST client used by the MCP adapter.
 type Client struct {
 	baseURL      string
 	apiKey       string
@@ -235,6 +236,38 @@ func (c *Client) GetExecution(ctx context.Context, executionID string) (*Executi
 	return &execution, nil
 }
 
+type ExternalContext struct {
+	Source string `json:"source"`
+	TaskID string `json:"taskId,omitempty"`
+}
+
+type CreateExecutionRequest struct {
+	ResourceID      string           `json:"resourceId"`
+	Action          string           `json:"action"`
+	ActionVersion   int              `json:"actionVersion"`
+	Parameters      map[string]any   `json:"parameters"`
+	Reason          string           `json:"reason"`
+	ExternalContext *ExternalContext `json:"externalContext,omitempty"`
+	TraceID         string           `json:"traceId,omitempty"`
+}
+
+func (c *Client) CreateExecution(ctx context.Context, request CreateExecutionRequest, idempotencyKey string) (*Execution, error) {
+	var execution Execution
+	if err := c.post(ctx, "/executions", request, idempotencyKey, &execution); err != nil {
+		return nil, err
+	}
+	return &execution, nil
+}
+
+func (c *Client) CancelExecution(ctx context.Context, executionID string) (*Execution, error) {
+	var execution Execution
+	path := "/executions/" + url.PathEscape(executionID) + "/cancel"
+	if err := c.post(ctx, path, nil, "", &execution); err != nil {
+		return nil, err
+	}
+	return &execution, nil
+}
+
 func (c *Client) WaitExecution(ctx context.Context, executionID string, timeout, poll time.Duration) (*Execution, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -269,17 +302,40 @@ func IsTerminal(status string) bool {
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {
+	return c.do(ctx, http.MethodGet, path, query, nil, "", out)
+}
+
+func (c *Client) post(ctx context.Context, path string, body any, idempotencyKey string, out any) error {
+	return c.do(ctx, http.MethodPost, path, nil, body, idempotencyKey, out)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, payload any, idempotencyKey string, out any) error {
 	requestURL := c.baseURL + path
 	if len(query) > 0 {
 		requestURL += "?" + query.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
+
+	var reader io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return &APIError{Code: "INVALID_ARGUMENT", Message: "请求参数无效"}
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, requestURL, reader)
 	if err != nil {
 		return &APIError{Code: "INVALID_ARGUMENT", Message: "请求参数无效"}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Warden-Integration", "mcp")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

@@ -15,7 +15,7 @@ cmd/warden-linux-connector/   Linux 主机 Connector Runtime（非 root）
 cmd/warden-linux-helper/      Linux systemd / Docker 固定动作 root Helper
 cmd/warden-host-connector/    macOS / Windows 主机 Connector（固定命令白名单）
 cmd/warden-network-connector/ H3C 网络设备 Connector Runtime（内网 SSH 只读）
-cmd/warden-mcp/               MCP 只读 stdio 适配器（本地 Agent 接入，见 docs/mcp.md）
+cmd/warden-mcp/               MCP stdio 适配器（只读 + 可选写工具，见 docs/mcp.md）
 ```
 
 ## 内部包
@@ -26,7 +26,7 @@ internal/domain/              领域对象、Hash 和 TaskEnvelope
 internal/policy/              Embedded/Remote OPA Provider
 internal/connector/           Runtime、TokenRequest 和 K8s Action
 internal/storage/postgres/    pgx 存储适配器与 RLS 租户隔离
-internal/mcp/                 MCP JSON-RPC、只读工具与 Warden REST 客户端
+internal/mcp/                 MCP JSON-RPC、只读/写工具与 Warden REST 客户端
 ```
 
 依赖方向和新代码放置规则见根目录 [`README.md`](../README.md)。
