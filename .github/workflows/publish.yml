@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '要发布的版本 tag（如 v0.4.3）'
+        description: '要发布的版本 tag（如 v0.4.4）'
         required: true
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
           version="${INPUT_VERSION:-$TAG_REF}"
           case "$version" in
             v[0-9]*) ;;
-            *) echo "版本必须以 v 开头（如 v0.4.3），实际：$version" >&2; exit 1 ;;
+            *) echo "版本必须以 v 开头（如 v0.4.4），实际：$version" >&2; exit 1 ;;
           esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
 

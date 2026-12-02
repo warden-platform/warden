@@ -2,7 +2,7 @@
 
 > **面向**：要给外部 Agent / MCP 客户端接 Warden 的维护者、集成方与安全评审者。
 > **读完你能**：判断 MCP 该做什么、不该做什么，知道首期工具契约、审批语义、安全边界和落地顺序。
-> **状态**：设计稿（2026-11-26）。P1 只读、P2 写闭环与 P3 Remote MCP（API Key + JSON 响应）已实现（尚未发布）；写工具默认关闭；OAuth/SSE/notifications 仍未实现。
+> **状态**：设计稿（2026-11-26）。P1 只读、P2 写闭环与 P3 Remote MCP（API Key + JSON 响应）已实现并随 v0.4.4 发布；写工具默认关闭；OAuth/SSE/notifications 仍未实现。
 > **相关**：[architecture](architecture.md#roadmap) · [api](api.md#execution) · [authorization](authorization.md) · [guides · 接入](guides.md#onboarding)
 
 ## 1. 背景与目标
@@ -34,7 +34,7 @@ Warden 已经提供面向外部 Agent 的 REST API：Agent 用独立 API Key 查
 | 策略与审批 | Rego 决策、`WAITING_APPROVAL`、AccessRequest、AccessGrant | 已实现 |
 | 审计 | Execution / 审批 / 审计事件，`execution_id`、`trace_id` 串联 | 已实现 |
 | 只读查询工具 | AI 助手已有 `query_resources` / `query_executions` / `query_audit_events`，服务端重校验 Scope | 已实现，可复用查询函数 |
-| MCP 协议与传输 | stdio 适配器（`server/cmd/warden-mcp`） | P1 只读 / P2 写闭环已实现（未发布）；Remote MCP 设计中 |
+| MCP 协议与传输 | stdio 适配器与 Remote MCP | stdio P1/P2 与 Remote MCP P3 已实现（v0.4.4）；OAuth/SSE/notifications 未实现 |
 
 结论：MCP 不需要重做授权与执行，只需要一层**薄的、受同一套守卫约束**的协议适配。
 
@@ -364,9 +364,9 @@ MCP 配置目前是**纯环境变量**，没有 `config.yaml` 字段。P1–P3 �
 | 阶段 | 交付 | 验收 |
 |---|---|---|
 | P0 设计 | 本文；工具契约与安全边界；文档索引 | 已完成（本文已合入） |
-| P1 只读 stdio | `server/cmd/warden-mcp` + `server/internal/mcp`：资源/动作发现、`get_execution`、`wait_execution`；无写工具 | 已实现（待发布）：MCP handshake、Scope 过滤、结果脱敏、等待轮询已有测试 |
-| P2 写闭环 | `request_action`、`cancel_execution`；审批链接；幂等；审计 `source=mcp`；写开关 | 已实现（待发布）：写工具默认关闭，审批链接、幂等头与 `externalContext.source=mcp` 已有测试 |
-| P3 Remote MCP | `/api/v1/mcp` Streamable HTTP；Bearer Key；限流；租户隔离；可选 OAuth/通知 | 已实现（待发布）：JSON 单请求/批处理、Bearer、无状态、按 Principal 限流、协议版本校验已有测试；OAuth/SSE/notifications 未实现 |
+| P1 只读 stdio | `server/cmd/warden-mcp` + `server/internal/mcp`：资源/动作发现、`get_execution`、`wait_execution`；无写工具 | 已随 v0.4.4 发布：MCP handshake、Scope 过滤、结果脱敏、等待轮询已有测试 |
+| P2 写闭环 | `request_action`、`cancel_execution`；审批链接；幂等；审计 `source=mcp`；写开关 | 已随 v0.4.4 发布：写工具默认关闭，审批链接、幂等头与 `externalContext.source=mcp` 已有测试 |
+| P3 Remote MCP | `/api/v1/mcp` Streamable HTTP；Bearer Key；限流；租户隔离；可选 OAuth/通知 | 已随 v0.4.4 发布：JSON 单请求/批处理、Bearer、无状态、按 Principal 限流、协议版本校验已有测试；OAuth/SSE/notifications 未实现 |
 
 P1/P2/P3 复用同一份 `internal/mcp` 工具与 Scope 校验，不另写一套查询逻辑。
 
@@ -398,4 +398,4 @@ P1/P2/P3 复用同一份 `internal/mcp` 工具与 Scope 校验，不另写一套
 
 ## 14. 状态与下一步
 
-当前状态：**P1 只读、P2 写闭环与 P3 Remote MCP（API Key）已实现（未发布）**；OAuth/SSE/notifications 未实现。写工具默认关闭，且仍受 Scope 与人工审批约束。下一步是 OAuth/SSE/notifications 与发布分发。
+当前状态：**P1 只读、P2 写闭环与 P3 Remote MCP（API Key）已随 v0.4.4 发布**；OAuth/SSE/notifications 未实现。写工具默认关闭，且仍受 Scope 与人工审批约束。下一步是 OAuth/SSE/notifications 与 `warden-mcp` 分发。
