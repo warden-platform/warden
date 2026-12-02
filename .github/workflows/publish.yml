@@ -133,7 +133,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: scripts
-          file: Dockerfile.deployer
+          file: scripts/Dockerfile.deployer
           platforms: linux/amd64
           push: true
           tags: |
