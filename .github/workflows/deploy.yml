@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '要部署的版本 tag（如 v0.4.3），可用于回滚'
+        description: '要部署的版本 tag（如 v0.4.4），可用于回滚'
         required: true
 
 permissions:

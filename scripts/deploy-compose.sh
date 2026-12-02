@@ -10,8 +10,8 @@
 # 修改本脚本后必须重新 install 一次，Actions 才会使用新版本。
 #
 # 用法：
-#   ./scripts/deploy-compose.sh v0.4.3
-#   DEPLOY_DIR=/opt/warden HEALTH_URL=http://127.0.0.1:8080/api/v1/health ./scripts/deploy-compose.sh v0.4.3
+#   ./scripts/deploy-compose.sh v0.4.4
+#   DEPLOY_DIR=/opt/warden HEALTH_URL=http://127.0.0.1:8080/api/v1/health ./scripts/deploy-compose.sh v0.4.4
 #
 # 迁移策略（可在 /etc/warden/deploy.env 覆盖）：
 #   MIGRATION_MODE=auto  只应用「新版本发布清单 − 上一版本发布清单」的差量（默认）
@@ -71,7 +71,7 @@ fi
 VERSION="${1:-}"
 case "$VERSION" in
   v[0-9]*) ;;
-  *) echo "用法: $0 <version，如 v0.4.3>" >&2; exit 2 ;;
+  *) echo "用法: $0 <version，如 v0.4.4>" >&2; exit 2 ;;
 esac
 if [[ ! "$VERSION" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
   echo "版本号含非法字符: $VERSION" >&2
