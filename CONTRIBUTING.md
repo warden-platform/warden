@@ -43,7 +43,7 @@ helm lint deploy/helm/warden-operator --set controlPlaneURL=https://warden.examp
 
 ## 发布与镜像同步
 
-双仓关系：**GitHub `warden-platform/warden`（master）是主仓库与合并门禁**，PR 必须通过 `server` / `web` 两项 Actions 检查（含 PostgreSQL service 的 DB 门控集成测试）方可合并；**Gitee `warden-platform/warden`（master）是国内镜像**，由 [.github/workflows/sync-gitee.yml](.github/workflows/sync-gitee.yml) 在 master 前进后自动快进同步 master，并在 GitHub Release 发布后同步 tag 与 Gitee 发行版（只普通 push，绝不 force；保护分支拦截会报出同步 PR；不搬 GitHub Release 附件）。Gitee 原有的 `ci-gate` 与镜像发布流水线已停用（Gitee Go 额度耗尽）。
+双仓关系：**GitHub `warden-platform/warden`（master）是主仓库与合并门禁**，PR 必须通过 `server` / `web` 两项 Actions 检查（含 PostgreSQL service 的 DB 门控集成测试）方可合并；**Gitee `warden-platform/warden`（master）是国内镜像**，由 [.github/workflows/sync-gitee.yml](.github/workflows/sync-gitee.yml) 在 master 前进后自动快进同步 master。发版时由 [.github/workflows/publish.yml](.github/workflows/publish.yml) 直接推送 tag 并创建 Gitee 发行版（复用 `scripts/publish-gitee-release.sh`；GitHub Release 由 `GITHUB_TOKEN` 创建，不会触发 `release` 事件，因此不能依赖 release 事件自动同步）。只普通 push，绝不 force；保护分支拦截会报出同步 PR；不搬 GitHub Release 附件。Gitee 原有的 `ci-gate` 与镜像发布流水线已停用（Gitee Go 额度耗尽）。
 
 ### 代码合入 master（日常）
 
@@ -58,7 +58,7 @@ master 是保护分支，禁止直接 push，一律走 PR：
 
 1. `CHANGELOG.md` 把 `[未发布]` 段转成版本化条目（破坏性变更、迁移、已知限制、部署注意写全），同步 README 发布状态与 Helm `Chart.yaml` 的 version/appVersion；对照 `[未发布]` 段的「下次发版待办」逐项勾销。
 2. `make verify` 全绿后按主题 commit、push、走上面的 PR 流程合入。
-3. 打 annotated tag 并 push 到 GitHub（如 `git tag -a v0.4.3 -m "..." && git push github v0.4.3`）：自动触发 [.github/workflows/publish.yml](.github/workflows/publish.yml)，构建 control/web/operator/connector 四镜像与内部 `warden-deploy` 脚本镜像并推送 ACR（version + latest 双 tag；仓库需配置 `ACR_USERNAME` / `ACR_PASSWORD` 两个 Secrets），镜像全部成功后自动创建 GitHub Release（正文取 `CHANGELOG.md` 对应版本小节，已存在则跳过）。
+3. 打 annotated tag 并 push 到 GitHub（如 `git tag -a v0.4.4 -m "..." && git push github v0.4.4`）：自动触发 [.github/workflows/publish.yml](.github/workflows/publish.yml)，构建 control/web/operator/connector 四镜像与内部 `warden-deploy` 脚本镜像并推送 ACR（version + latest 双 tag；仓库需配置 `ACR_USERNAME` / `ACR_PASSWORD` 两个 Secrets），镜像全部成功后自动创建 GitHub Release（正文取 `CHANGELOG.md` 对应版本小节，已存在则跳过），并调用 `scripts/publish-gitee-release.sh` 同步 Gitee tag 与发行版（需要 `GITEE_USERNAME` / `GITEE_TOKEN`；Gitee 失败不阻塞部署）。
 4. 兜底：构建机上仍可 `scripts/publish-acr.sh vX.Y.Z`（凭据 `.secrets/acr_*` 600）。compose 示例与 Helm Chart 默认指向 ACR 公开镜像，使用者免构建。
 5. 生产部署（从 ACR 拉公开镜像，服务器不编译）：
    - **自动化**：tag 发布成功后自动触发 [.github/workflows/deploy.yml](.github/workflows/deploy.yml)，在自托管 runner（部署机）上执行 `sudo -n /usr/local/bin/warden-deploy vX.Y.Z`：
@@ -76,7 +76,7 @@ master 是保护分支，禁止直接 push，一律走 PR：
    - **手动兜底**：备份（pg_dump `-Fc` + compose/nginx 快照）→ 应用 `deploy/release/migrations.txt` 中的新迁移（`docker exec ... psql -v ON_ERROR_STOP=1 -1 < SQL`）→ 设 `WARDEN_VERSION=vX.Y.Z` 后 `docker compose up -d`（自动 pull）→ 公网验证 health/登录/SSO 未破坏。
    - 部署机需装一次 self-hosted runner，注册标签须包含 `self-hosted` 与 `Linux`（与 [deploy.yml](.github/workflows/deploy.yml) 的 `runs-on` 一致）。
 
-注意：GitHub 是 tag 与 Release 的源头，发版 tag 直接 push 到 GitHub；Gitee 自动同步覆盖 master、tag 与 Gitee 发行版（正文取 GitHub Release，不搬附件）。自动同步需要在仓库配置 `GITEE_USERNAME` / `GITEE_TOKEN` 两个 Secrets；未配置时 workflow 会 warning 跳过，不阻塞 master。`systemd-run`（publish-acr / 后台构建）不继承工作目录，须绝对路径。
+注意：GitHub 是 tag 与 Release 的源头，发版 tag 直接 push 到 GitHub；Gitee 发版同步在 `publish.yml` 内完成（正文取 GitHub Release，不搬附件），`sync-gitee.yml` 负责 master 镜像与手工/回填。需要在仓库配置 `GITEE_USERNAME` / `GITEE_TOKEN` 两个 Secrets；未配置时 workflow 会 warning 跳过，不阻塞 master 或生产部署。`systemd-run`（publish-acr / 后台构建）不继承工作目录，须绝对路径。
 
 ## 代码约定
 

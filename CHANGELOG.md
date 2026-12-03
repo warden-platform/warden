@@ -5,7 +5,11 @@
 
 ## [未发布]
 
-（暂无）
+### 变更
+
+- **发布流水线补齐 Gitee 发行版**：`publish.yml` 在创建 GitHub Release 后直接推送 tag 并创建 Gitee 发行版（复用 `scripts/publish-gitee-release.sh`），不再依赖 `GITHUB_TOKEN` 创建 Release 时不会触发的 `release` 事件；Gitee 同步失败不阻塞生产部署。
+
+（暂无其他）
 
 ## [0.4.4] - 2026-12-02
 
