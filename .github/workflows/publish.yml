@@ -2,7 +2,9 @@ name: Publish images
 
 # 发版镜像：push tag（v*）或手动触发，构建控制面 / 管理端 / operator / connector
 # 四个面向用户的镜像，以及维护者内部使用的 warden-deploy 部署脚本镜像，推送到阿里云
-# ACR，随后为该 tag 创建 GitHub Release（正文取 CHANGELOG.md 对应版本小节）。
+# ACR，随后为该 tag 创建 GitHub Release（正文取 CHANGELOG.md 对应版本小节），并同步
+# tag/发行版到 Gitee（GitHub Release 由 GITHUB_TOKEN 创建，不会触发 release 事件，
+# 所以 Gitee 发布必须在本 workflow 内完成；Gitee 失败不阻塞生产部署）。
 # 发布正式环境只需打一个新 tag，然后把部署清单（compose / Helm）里的 image 版本改成该 tag。
 #
 # 仅上游仓库执行；fork 请自行调整条件与 Secrets，不要直接依赖本 workflow。
@@ -179,3 +181,30 @@ jobs:
             --verify-tag \
             --title "Warden $VERSION" \
             --notes-file "$notes"
+
+  # GitHub Release 由 GITHUB_TOKEN 创建，不会再触发 release 事件；Gitee 的 tag 与
+  # 发行版必须在这里同步。Gitee 是镜像，失败不阻塞生产部署（continue-on-error）。
+  gitee-release:
+    needs: [prepare, github-release]
+    if: github.repository == 'warden-platform/warden'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.version || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Sync tag and release to Gitee
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_USERNAME:-}" ] || [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "::warning::未配置 GITEE_USERNAME / GITEE_TOKEN，跳过 Gitee tag/发行版同步"
+            exit 0
+          fi
+          bash scripts/publish-gitee-release.sh
