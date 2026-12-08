@@ -28,6 +28,7 @@ import { canUser } from '../../shared/api'
 import { MyAccessCard } from '../components/MyAccessCard'
 import { ErrorState, LoadingState } from '../components/States'
 import { Kpi } from '../components/Kpi'
+import { ModalLayer } from '../components/ModalLayer'
 import { useApp } from '../components/Toast'
 import { useApiQuery } from '../lib/useApiQuery'
 
@@ -358,8 +359,7 @@ export function ProjectsPage() {
         </div>
       </section>
       {editing && (
-        <div className="modal-layer" role="presentation">
-          <button className="modal-scrim" aria-label="关闭项目编辑" onClick={() => setEditing(null)} />
+        <ModalLayer onClose={() => setEditing(null)} label="关闭项目编辑">
           <form className="secret-dialog project-edit-dialog form-grid" role="dialog" aria-modal="true" onSubmit={save}>
             <div className="dialog-heading">
               <div>
@@ -387,11 +387,10 @@ export function ProjectsPage() {
               </button>
             </div>
           </form>
-        </div>
+        </ModalLayer>
       )}
       {memberProject && (
-        <div className="modal-layer" role="presentation">
-          <button className="modal-scrim" aria-label="关闭成员管理" onClick={() => setMemberProject(null)} />
+        <ModalLayer onClose={() => setMemberProject(null)} label="关闭成员管理">
           <section className="secret-dialog project-member-dialog" role="dialog" aria-modal="true">
             <div className="dialog-heading">
               <div>
@@ -488,7 +487,7 @@ export function ProjectsPage() {
               )}
             </div>
           </section>
-        </div>
+        </ModalLayer>
       )}
     </div>
   )

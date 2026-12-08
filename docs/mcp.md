@@ -116,13 +116,14 @@ flowchart LR
 ### 4.2 Remote MCP（P3 已实现）
 
 - 路径：`POST /api/v1/mcp`，复用现有 `/api` 反向代理与 TLS 终结，不新增外网路径；`GET` / `DELETE` 返回 405（未提供 SSE 流）；
-- 传输：MCP Streamable HTTP，单请求与 JSON-RPC batch 均支持；通知返回 202；
+- 传输：MCP Streamable HTTP，单请求与 JSON-RPC batch 均支持（批量上限 20 条）；通知返回 202；
 - 认证：`Authorization: Bearer <agent-api-key>`，租户与 Scope 由该 Key 解析；Cookie 会话不可用于 Remote MCP；
 - 无状态：不返回 `Mcp-Session-Id`，每次 POST 重新认证并按 capabilities 重建工具列表；
 - 不新增「tenant_id」工具参数，避免客户端伪造租户；
 - 可选 `MCP-Protocol-Version` 请求头会校验；响应为 `application/json`；
-- 每 Principal 每分钟读/写限流（单实例内存计数，多副本为 N×）；
-- 默认关闭，`WARDEN_MCP_ENABLED=true` 才注册路由；
+- 每 Principal 每分钟读/写限流，**按工具调用次数计数**（一个 batch 内的 N 个写调用消耗 N 个写配额；单实例内存计数，多副本为 N×）；
+- 写/读分类取自工具注册表的 `readOnlyHint` 注解，未注册的工具按写处理；
+- 默认关闭，`WARDEN_MCP_ENABLED=true` 才注册路由，且必须同时设置 `WARDEN_PUBLIC_CONTROL_URL`（缺失则启动失败，审批链接不从请求 Host 推导）；
 - 远程 MCP 客户端若只支持 OAuth，后续再评估 OAuth 2.1 适配；当前 API Key + 自定义 Header 是首期契约。
 
 ## 5. 工具契约
@@ -303,7 +304,7 @@ SUCCEEDED / FAILED / UNKNOWN    AccessGrant → 执行
 - **租户来自 API Key**：不接受 `tenant_id`、`principal_id` 之类参数；所有查询与执行沿用现有 Tenant / Project scope 守卫；
 - **结果按 Principal 可见范围**：复用现有查询函数与脱敏逻辑，不把 `metadata`、日志、凭据返回给 MCP；
 - **审计**：Execution 记录 Principal、`trace_id`、`external_context`；MCP 适配器写入 `source=mcp` + 一个关联 ID（`agentId` 或生成的 `taskId`），便于在审计里区分来源。首期不新增数据库字段/迁移；
-- **限流**：按 Principal + Tool 维度限流（建议读 60/min、写 10/min，最终值以压测与运营配置为准）；超限返回 `RATE_LIMITED`；
+- **限流**：按 Principal + 读写分类限流，**按工具调用次数计数**（建议读 60/min、写 10/min，最终值以压测与运营配置为准）；单个 batch 内的每个写调用各消耗一个写配额，batch 最多 20 条；超限返回 `RATE_LIMITED`；
 - **幂等**：写动作要求 `idempotency_key`，同一 Principal 下同 Key 重试复用既有 Execution；外部上下文不同时返回 `IDEMPOTENCY_CONFLICT`（沿用现有语义）。
 
 ## 8. 安全边界与红线
@@ -353,9 +354,9 @@ go -C server build -o bin/warden-mcp ./cmd/warden-mcp
 | `WARDEN_MCP_ALLOW_WRITES` | `false` | 是否暴露写工具 |
 | `WARDEN_MCP_MAX_WAIT_SECONDS` | `60` | `wait_execution` 上限 |
 | `WARDEN_MCP_TIMEOUT_SECONDS` | `30` | 控制面回调自身 REST API 的超时 |
-| `WARDEN_MCP_RATE_LIMIT_READ` | `60` | 每 Principal 每分钟读请求上限（每实例） |
-| `WARDEN_MCP_RATE_LIMIT_WRITE` | `10` | 每 Principal 每分钟写请求上限（每实例） |
-| `WARDEN_PUBLIC_CONTROL_URL` | 空 | 用于回环 API 与审批链接；为空时 API 回环固定到 `127.0.0.1:<WARDEN_PORT>/api/v1`，审批链接退化到请求 origin |
+| `WARDEN_MCP_RATE_LIMIT_READ` | `60` | 每 Principal 每分钟读调用上限（每实例） |
+| `WARDEN_MCP_RATE_LIMIT_WRITE` | `10` | 每 Principal 每分钟写调用上限（每实例，按工具调用次数计数） |
+| `WARDEN_PUBLIC_CONTROL_URL` | 无（必填） | 开启 `WARDEN_MCP_ENABLED=true` 时**必须**设置，用于回环 API 与审批链接；缺失则控制面启动失败，不再从请求 Host / `X-Forwarded-Proto` 推导 |
 
 MCP 配置目前是**纯环境变量**，没有 `config.yaml` 字段。P1–P3 均不新增数据库迁移；若后续需要独立的 MCP 审计通道字段，再单独评估迁移与 `audit_events.action` 枚举影响。
 

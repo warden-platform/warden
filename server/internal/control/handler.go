@@ -331,7 +331,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	protected.HandleFunc("POST /api/v1/executions/{id}/cancel", RequireScope("warden:executions:cancel:self", h.CancelExecution))
 	protected.HandleFunc("GET /api/v1/executions", RequireScope("warden:executions:read:self", h.ListExecutions))
 	protected.HandleFunc("GET /api/v1/resources", RequireScope("warden:resources:read", h.ListResources))
-	protected.HandleFunc("GET /api/v1/topology", RequireScope("warden:resources:read", h.GetTopology))
+	// The topology tree embeds the full connector and integration inventory
+	// (including endpoints), so it is gated at tenant-admin level exactly like
+	// GET /connectors and GET /policy-rules — not at warden:resources:read.
+	protected.HandleFunc("GET /api/v1/topology", RequireTenantAdmin(h.GetTopology))
 	protected.HandleFunc("GET /api/v1/resources/stats", RequireScope("warden:resources:read", h.ResourceStats))
 	protected.HandleFunc("GET /api/v1/actions", RequireScope("warden:resources:read", h.ListAvailableActions))
 	protected.HandleFunc("GET /api/v1/resources/{id}/actions", RequireScope("warden:resources:read", h.ListResourceActions))
