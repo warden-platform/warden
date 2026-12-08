@@ -1,6 +1,6 @@
-import { useState } from 'react'
-import { ChevronDown, Fingerprint, ListFilter, Search, SlidersHorizontal } from 'lucide-react'
-import { listAuditEvents } from '../../shared/api'
+import { useRef, useState } from 'react'
+import { ChevronDown, Fingerprint, ListFilter, Loader2, Search, SlidersHorizontal } from 'lucide-react'
+import { listAuditEvents, type ApiAuditEvent } from '../../shared/api'
 import { Badge } from '../components/Badge'
 import { EmptyState, ErrorState, LoadingState } from '../components/States'
 import { apiAuditToView } from '../lib/mappers'
@@ -17,6 +17,10 @@ const CATEGORY_QUERY: Record<string, string> = {
   系统: 'system',
 }
 
+// The audit trail is append-only and unbounded, so the page walks it with
+// offset paging instead of showing only the newest window.
+const PAGE_SIZE = 200
+
 export function AuditPage() {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<string>('全部')
@@ -25,24 +29,62 @@ export function AuditPage() {
   const [taskId, setTaskId] = useState('')
   const [delegationTokenId, setDelegationTokenId] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [extraEvents, setExtraEvents] = useState<ApiAuditEvent[]>([])
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [moreError, setMoreError] = useState('')
+  const [hasMore, setHasMore] = useState(false)
+  // Bumped whenever the first page is (re)loaded; a "load more" response that
+  // started before that must not be appended to the new result set.
+  const generation = useRef(0)
+
+  const filters = {
+    q: query.trim(),
+    category: CATEGORY_QUERY[category],
+    workspaceId: workspaceId.trim(),
+    agentId: agentId.trim(),
+    taskId: taskId.trim(),
+    delegationTokenId: delegationTokenId.trim(),
+  }
 
   const eventsQuery = useApiQuery(
-    () =>
-      listAuditEvents({
-        q: query.trim(),
-        category: CATEGORY_QUERY[category],
-        workspaceId: workspaceId.trim(),
-        agentId: agentId.trim(),
-        taskId: taskId.trim(),
-        delegationTokenId: delegationTokenId.trim(),
-      }),
+    () => listAuditEvents(filters, PAGE_SIZE, 0),
     [query, category, workspaceId, agentId, taskId, delegationTokenId],
-    { debounceMs: 300 },
+    {
+      debounceMs: 300,
+      onSuccess: (rows) => {
+        generation.current += 1
+        setExtraEvents([])
+        setMoreError('')
+        setHasMore(rows.length === PAGE_SIZE)
+      },
+    },
   )
-  const events = eventsQuery.data ?? []
+  const firstPage = eventsQuery.data ?? []
+  const events = extraEvents.length ? [...firstPage, ...extraEvents] : firstPage
   const loading = eventsQuery.loading
   const error = eventsQuery.error
   const load = () => eventsQuery.reload()
+
+  const loadMore = () => {
+    if (loadingMore || !hasMore) return
+    const startedAt = generation.current
+    setLoadingMore(true)
+    setMoreError('')
+    listAuditEvents(filters, PAGE_SIZE, events.length)
+      .then((rows) => {
+        if (generation.current !== startedAt) return
+        setExtraEvents((prev) => [...prev, ...rows])
+        setHasMore(rows.length === PAGE_SIZE)
+      })
+      .catch((e: Error) => {
+        if (generation.current !== startedAt) return
+        setMoreError(e.message || '加载更多失败')
+      })
+      .finally(() => {
+        if (generation.current !== startedAt) return
+        setLoadingMore(false)
+      })
+  }
 
   if (loading) return <LoadingState />
   if (error) return <ErrorState message={error} onRetry={() => load()} />
@@ -54,7 +96,9 @@ export function AuditPage() {
     <section className="panel">
       <div className="ops-ph">
         <span>Audit Trail · 不可变审计时间线</span>
-        <span className="font-mono text-[10px] text-content-subtle dark:text-content-dark-subtle">{list.length} 条事件</span>
+        <span className="font-mono text-[10px] text-content-subtle dark:text-content-dark-subtle">
+          {hasMore ? `已加载 ${list.length} 条` : `${list.length} 条事件`}
+        </span>
       </div>
       <div className="toolbar">
         <div className="search-box">
@@ -156,6 +200,17 @@ export function AuditPage() {
               <code title={item.traceId}>{item.traceId}</code>
             </div>
           ))}
+        </div>
+      )}
+      {(hasMore || moreError) && (
+        <div className="mt-4 flex flex-col items-center gap-2">
+          {moreError && <p className="text-xs text-content-subtle">{moreError}</p>}
+          {hasMore && (
+            <button className="quiet-button" onClick={loadMore} disabled={loadingMore}>
+              {loadingMore && <Loader2 size={15} className="spin" />}
+              {loadingMore ? '正在加载' : `加载更早的 ${PAGE_SIZE} 条`}
+            </button>
+          )}
         </div>
       )}
     </section>

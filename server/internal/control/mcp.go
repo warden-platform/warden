@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -19,6 +20,10 @@ import (
 const (
 	mcpServerVersion = "0.3.0"
 	mcpMaxBodyBytes  = 2 << 20
+	// mcpMaxBatchMessages caps a JSON-RPC batch. Without a cap a single POST can
+	// carry an unbounded number of tool calls, which used to consume one rate
+	// limit token in total.
+	mcpMaxBatchMessages = 20
 )
 
 // mcpEndpoint is the opt-in Remote MCP (Streamable HTTP) endpoint. It is
@@ -39,20 +44,15 @@ func newMCPEndpoint() *mcpEndpoint {
 	}
 
 	publicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("WARDEN_PUBLIC_CONTROL_URL")), "/")
-	apiBaseURL := ""
-	webURL := ""
-	if publicURL != "" {
-		apiBaseURL = publicURL + "/api/v1"
-		webURL = publicURL
-	} else {
-		// Avoid deriving the API origin from the request Host: that would let a
-		// caller redirect the server's own bearer token to an external host.
-		port := strings.TrimSpace(os.Getenv("WARDEN_PORT"))
-		if port == "" {
-			port = "8080"
-		}
-		apiBaseURL = "http://127.0.0.1:" + port + "/api/v1"
+	// The approval URL handed to agents must not be derived from the request
+	// Host / X-Forwarded-Proto: a caller could then steer humans to an
+	// attacker-controlled origin. Require an explicit public URL instead of
+	// silently falling back, so a misconfigured deployment fails at startup.
+	if publicURL == "" {
+		log.Fatalf("WARDEN_MCP_ENABLED=true 需要同时设置 WARDEN_PUBLIC_CONTROL_URL（审批链接不能从请求 Host 推导）")
 	}
+	apiBaseURL := publicURL + "/api/v1"
+	webURL := publicURL
 
 	endpoint := &mcpEndpoint{
 		apiBaseURL:     apiBaseURL,
@@ -115,13 +115,6 @@ func (e *mcpEndpoint) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isWrite := mcpMessagesAreWrite(messages)
-	if allowed, retryAfter := e.limiter.allow(identity.Principal.ID, isWrite); !allowed {
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		jsonError(w, http.StatusTooManyRequests, "RATE_LIMITED", "MCP 请求过于频繁")
-		return
-	}
-
 	client, err := mcp.NewClient(e.apiBaseURL, token, e.requestTimeout)
 	if err != nil {
 		log.Printf("remote MCP client configuration failed: %v", err)
@@ -129,16 +122,26 @@ func (e *mcpEndpoint) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	webURL := e.webURL
-	if webURL == "" {
-		webURL = mcpRequestOrigin(r)
-	}
-	tools := mcp.Tools(client, Capabilities(identity.Scopes), e.maxWait, e.allowWrites, webURL)
+	tools := mcp.Tools(client, Capabilities(identity.Scopes), e.maxWait, e.allowWrites, e.webURL)
 	instructions := mcp.ReadOnlyInstructions
 	if e.allowWrites {
 		instructions = mcp.WriteInstructions
 	}
 	server := mcp.NewServer("warden-control-mcp", mcpServerVersion, instructions, tools, nil, nil, nil)
+
+	// Charge the limiter per tool call, not per HTTP request: a batch carrying N
+	// write calls must consume N write tokens.
+	reads, writes := mcpCountToolCalls(tools, messages)
+	if allowed, retryAfter := e.limiter.allowN(identity.Principal.ID, false, reads); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		jsonError(w, http.StatusTooManyRequests, "RATE_LIMITED", "MCP 请求过于频繁")
+		return
+	}
+	if allowed, retryAfter := e.limiter.allowN(identity.Principal.ID, true, writes); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		jsonError(w, http.StatusTooManyRequests, "RATE_LIMITED", "MCP 写请求过于频繁")
+		return
+	}
 
 	responses := make([]json.RawMessage, 0, len(messages))
 	for _, message := range messages {
@@ -177,6 +180,9 @@ func decodeMCPMessages(body []byte) ([]json.RawMessage, bool, error) {
 		if len(batch) == 0 {
 			return nil, false, errors.New("MCP 批量请求不能为空")
 		}
+		if len(batch) > mcpMaxBatchMessages {
+			return nil, false, fmt.Errorf("MCP 批量请求最多 %d 条，实际 %d 条", mcpMaxBatchMessages, len(batch))
+		}
 		return batch, true, nil
 	}
 	var single json.RawMessage
@@ -186,7 +192,12 @@ func decodeMCPMessages(body []byte) ([]json.RawMessage, bool, error) {
 	return []json.RawMessage{single}, false, nil
 }
 
-func mcpMessagesAreWrite(messages []json.RawMessage) bool {
+// mcpCountToolCalls counts tools/call invocations in a request, split by
+// read/write. Write classification comes from the tool registry's readOnlyHint
+// annotation, so a newly added write tool is classified correctly without
+// touching this file. Non tools/call messages count as one read each so that
+// initialize/tools/list traffic is still bounded.
+func mcpCountToolCalls(tools []mcp.Tool, messages []json.RawMessage) (reads, writes int) {
 	for _, message := range messages {
 		var request struct {
 			Method string `json:"method"`
@@ -195,14 +206,20 @@ func mcpMessagesAreWrite(messages []json.RawMessage) bool {
 			} `json:"params"`
 		}
 		if err := json.Unmarshal(message, &request); err != nil {
+			reads++
 			continue
 		}
-		if request.Method == "tools/call" &&
-			(request.Params.Name == "warden_request_action" || request.Params.Name == "warden_cancel_execution") {
-			return true
+		if request.Method != "tools/call" {
+			reads++
+			continue
 		}
+		if mcp.IsWriteTool(tools, request.Params.Name) {
+			writes++
+			continue
+		}
+		reads++
 	}
-	return false
+	return reads, writes
 }
 
 func mcpBearerToken(r *http.Request) string {
@@ -212,21 +229,6 @@ func mcpBearerToken(r *http.Request) string {
 		return ""
 	}
 	return strings.TrimSpace(header[len(prefix):])
-}
-
-func mcpRequestOrigin(r *http.Request) string {
-	scheme := "https"
-	if r.TLS == nil {
-		if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); forwarded != "" {
-			scheme = strings.TrimSpace(strings.Split(forwarded, ",")[0])
-		} else {
-			scheme = "http"
-		}
-	}
-	if r.Host == "" {
-		return ""
-	}
-	return scheme + "://" + r.Host
 }
 
 type mcpRateWindow struct {
@@ -250,8 +252,15 @@ func newMCPRateLimiter(readLimit, writeLimit int) *mcpRateLimiter {
 	}
 }
 
+// allow charges one token for a single request of the given class.
 func (l *mcpRateLimiter) allow(principalID string, write bool) (bool, int) {
-	if l == nil {
+	return l.allowN(principalID, write, 1)
+}
+
+// allowN charges n tokens at once. n <= 0 is a no-op that always allows, so a
+// request containing only reads never touches the write window and vice versa.
+func (l *mcpRateLimiter) allowN(principalID string, write bool, n int) (bool, int) {
+	if l == nil || n <= 0 {
 		return true, 0
 	}
 	limit := l.readLimit
@@ -283,14 +292,14 @@ func (l *mcpRateLimiter) allow(principalID string, write bool) (bool, int) {
 		window = &mcpRateWindow{reset: now.Add(time.Minute)}
 		l.windows[key] = window
 	}
-	if window.used >= limit {
+	if window.used+n > limit {
 		retryAfter := int(time.Until(window.reset).Seconds())
 		if retryAfter < 1 {
 			retryAfter = 1
 		}
 		return false, retryAfter
 	}
-	window.used++
+	window.used += n
 	return true, 0
 }
 

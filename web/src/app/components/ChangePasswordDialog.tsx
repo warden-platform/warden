@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { KeyRound, X } from 'lucide-react'
 import { ApiError, changeOwnPassword } from '../../shared/api'
+import { ModalLayer } from './ModalLayer'
 
 export function ChangePasswordDialog({ onClose, onChanged }: { onClose: () => void; onChanged: () => void }) {
   const [currentPassword, setCurrentPassword] = useState('')
@@ -22,8 +23,7 @@ export function ChangePasswordDialog({ onClose, onChanged }: { onClose: () => vo
       .finally(() => setBusy(false))
   }
   return (
-    <div className="modal-layer" role="presentation">
-      <button className="modal-scrim" aria-label="关闭修改密码" onClick={onClose} />
+    <ModalLayer onClose={onClose} label="关闭修改密码">
       <form
         className="secret-dialog change-password-dialog form-grid"
         role="dialog"
@@ -87,6 +87,6 @@ export function ChangePasswordDialog({ onClose, onChanged }: { onClose: () => vo
           </button>
         </div>
       </form>
-    </div>
+    </ModalLayer>
   )
 }

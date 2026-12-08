@@ -14,6 +14,7 @@ import {
   type Invitation,
 } from '../../shared/api'
 import { EmptyState, ErrorState, LoadingState } from '../components/States'
+import { ModalLayer } from '../components/ModalLayer'
 import { useApp } from '../components/Toast'
 import { EMPTY_ARRAY, useApiQuery } from '../lib/useApiQuery'
 
@@ -360,8 +361,7 @@ export function ProjectUsersPage() {
       </section>
       <InvitationsPanel />
       {resetUser && (
-        <div className="modal-layer" role="presentation">
-          <button className="modal-scrim" aria-label="关闭密码重置" onClick={() => setResetUser(null)} />
+        <ModalLayer onClose={() => setResetUser(null)} label="关闭密码重置">
           <form
             className="secret-dialog project-user-password-dialog form-grid"
             role="dialog"
@@ -400,7 +400,7 @@ export function ProjectUsersPage() {
               </button>
             </div>
           </form>
-        </div>
+        </ModalLayer>
       )}
     </div>
   )

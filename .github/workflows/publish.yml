@@ -45,10 +45,12 @@ jobs:
         run: |
           set -euo pipefail
           version="${INPUT_VERSION:-$TAG_REF}"
-          case "$version" in
-            v[0-9]*) ;;
-            *) echo "版本必须以 v 开头（如 v0.4.4），实际：$version" >&2; exit 1 ;;
-          esac
+          # 与 deploy.yml 保持一致：只接受严格的 vX.Y.Z，
+          # 避免手动输入的换行/元字符进入镜像 tag 与 Release 标题。
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "版本必须为 vX.Y.Z（如 v0.4.4），实际：$version" >&2
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   server-images:

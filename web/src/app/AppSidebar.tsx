@@ -32,6 +32,24 @@ import { WardenLogo } from './components/WardenLogo'
 type NavItem = { to: string; label: string; icon: LucideIcon; requires?: string }
 type NavGroup = { caption: string; en: string; items: NavItem[] }
 
+/**
+ * Capability required by a route, or undefined when the route is open to every
+ * signed-in user. App.tsx guards its routes with this same table so a hidden
+ * menu item can never be reached by typing the URL — the two must not drift.
+ *
+ * Detail routes inherit from the list they belong to: /connectors/:id is as
+ * restricted as /connectors.
+ */
+export const routeCapability = (path: string): string | undefined => {
+  const items = navGroups.flatMap((group) => group.items)
+  const exact = items.find((item) => item.to === path)
+  if (exact) return exact.requires
+  const parent = items
+    .filter((item) => path.startsWith(`${item.to}/`))
+    .sort((a, b) => b.to.length - a.to.length)[0]
+  return parent?.requires
+}
+
 const navGroups: NavGroup[] = [
   {
     caption: '态势',

@@ -56,13 +56,18 @@ jobs:
         run: |
           set -euo pipefail
           version="${INPUT_VERSION:-$RUN_TAG}"
-          case "$version" in
-            v[0-9]*) ;;
-            *) echo "无效版本（须以 v 开头）: $version" >&2; exit 1 ;;
-          esac
+          # 只接受严格的 vX.Y.Z：workflow_dispatch 的输入是任意字符串，
+          # 弱校验（case v[0-9]*）挡不住换行与 shell 元字符。
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "无效版本（须为 vX.Y.Z）: $version" >&2
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Deploy on host
+        env:
+          # 通过环境变量传参，不把 ${{ }} 插值进脚本正文，避免模板注入。
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
           set -euo pipefail
-          sudo -n /usr/local/bin/warden-deploy "${{ steps.v.outputs.version }}"
+          sudo -n /usr/local/bin/warden-deploy "$VERSION"

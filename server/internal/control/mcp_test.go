@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gitee.com/warden-platform/warden/server/internal/domain"
+	"gitee.com/warden-platform/warden/server/internal/mcp"
 )
 
 func TestNewMCPEndpointConfiguration(t *testing.T) {
@@ -169,6 +170,92 @@ func TestMCPHTTPRateLimit(t *testing.T) {
 	}
 	if second.Header().Get("Retry-After") == "" {
 		t.Fatal("missing Retry-After")
+	}
+}
+
+// 一个 POST 里塞 N 个写调用必须消耗 N 个写配额，否则批量请求可以绕过写限流。
+func TestMCPBatchWriteCallsConsumeOneTokenEach(t *testing.T) {
+	endpoint, _ := newTestMCPEndpoint(t, true, newMCPRateLimiter(60, 2))
+	body := `[` +
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"warden_request_action","arguments":{"resource_id":"res-1","action":"deployment.update_image","action_version":2,"parameters":{"image":"registry.example.com/checkout:1.8.3"},"reason":"release","idempotency_key":"idem-b1"}}},` +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"warden_request_action","arguments":{"resource_id":"res-1","action":"deployment.update_image","action_version":2,"parameters":{"image":"registry.example.com/checkout:1.8.4"},"reason":"release","idempotency_key":"idem-b2"}}},` +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"warden_request_action","arguments":{"resource_id":"res-1","action":"deployment.update_image","action_version":2,"parameters":{"image":"registry.example.com/checkout:1.8.5"},"reason":"release","idempotency_key":"idem-b3"}}}` +
+		`]`
+	response := doMCPRequest(t, endpoint, body, nil)
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("3 write calls against write limit 2 status = %d: %s", response.Code, response.Body.String())
+	}
+	if response.Header().Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After")
+	}
+}
+
+// 批量条数必须有上限，避免单个 POST 携带无界数量的工具调用。
+func TestMCPBatchSizeIsCapped(t *testing.T) {
+	endpoint, _ := newTestMCPEndpoint(t, false, nil)
+	items := make([]string, 0, mcpMaxBatchMessages+1)
+	for i := 0; i <= mcpMaxBatchMessages; i++ {
+		items = append(items, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	}
+	response := doMCPRequest(t, endpoint, "["+strings.Join(items, ",")+"]", nil)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("oversized batch status = %d: %s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "INVALID_REQUEST_BODY") {
+		t.Fatalf("oversized batch body = %s", response.Body.String())
+	}
+}
+
+// 写工具分类必须来自注册表的 readOnlyHint，而不是硬编码工具名。
+func TestMCPCountToolCallsUsesReadOnlyHint(t *testing.T) {
+	tools := []mcp.Tool{
+		{Name: "warden_list_resources", Annotations: map[string]any{"readOnlyHint": true}},
+		{Name: "warden_request_action", Annotations: map[string]any{"readOnlyHint": false}},
+		{Name: "warden_future_write_tool", Annotations: map[string]any{"readOnlyHint": false}},
+	}
+	messages := []json.RawMessage{
+		json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"warden_list_resources"}}`),
+		json.RawMessage(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"warden_request_action"}}`),
+		json.RawMessage(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"warden_future_write_tool"}}`),
+		json.RawMessage(`{"jsonrpc":"2.0","id":4,"method":"tools/list"}`),
+	}
+	reads, writes := mcpCountToolCalls(tools, messages)
+	if writes != 2 {
+		t.Fatalf("writes = %d, want 2（含未硬编码的新写工具）", writes)
+	}
+	if reads != 2 {
+		t.Fatalf("reads = %d, want 2", reads)
+	}
+}
+
+// 未知工具按写处理，避免新增工具被当作读而绕过写限流。
+func TestMCPUnknownToolCountsAsWrite(t *testing.T) {
+	tools := []mcp.Tool{{Name: "warden_list_resources", Annotations: map[string]any{"readOnlyHint": true}}}
+	if !mcp.IsWriteTool(tools, "warden_not_registered") {
+		t.Fatal("unknown tool should be classified as write")
+	}
+	if mcp.IsWriteTool(tools, "warden_list_resources") {
+		t.Fatal("readOnlyHint=true tool should not be classified as write")
+	}
+	if !mcp.IsWriteTool(nil, "warden_request_action") {
+		t.Fatal("empty registry should classify as write")
+	}
+}
+
+// allowN 必须一次性扣减 n 个配额，且 n<=0 不消耗任何窗口。
+func TestMCPRateLimiterAllowN(t *testing.T) {
+	limiter := newMCPRateLimiter(10, 3)
+	if allowed, _ := limiter.allowN("agent-a", true, 0); !allowed {
+		t.Fatal("n=0 should be allowed without charging")
+	}
+	if allowed, _ := limiter.allowN("agent-a", true, 2); !allowed {
+		t.Fatal("2 of 3 write tokens should be allowed")
+	}
+	if allowed, _ := limiter.allowN("agent-a", true, 2); allowed {
+		t.Fatal("4 of 3 write tokens should be rejected")
+	}
+	if allowed, _ := limiter.allowN("agent-a", false, 5); !allowed {
+		t.Fatal("read window must be independent of write window")
 	}
 }
 
