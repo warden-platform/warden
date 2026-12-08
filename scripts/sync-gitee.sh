@@ -5,7 +5,7 @@
 # GitHub Actions 的 .github/workflows/sync-gitee.yml 已在 master 前进后自动执行，
 # 并同步 tag 与 Gitee 发行版；本脚本只做 master 兜底，用于人工处理保护分支拦截
 # 或在本机验证同步结果。
-# 与 sync-github.sh（Gitee 快照 -> GitHub）方向相反。
+# 反方向（Gitee -> GitHub）没有脚本：GitHub master 是受保护分支，只能走 PR。
 #
 # 用法：
 #   scripts/sync-gitee.sh     # 快进同步 github/master -> origin/master

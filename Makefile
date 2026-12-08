@@ -1,4 +1,4 @@
-.PHONY: init-local init-prod-secrets init-db-roles verify migrate migrate-release sync-github sync-gitee server-test server-vet server-build server-build-linux-amd64 server-build-linux-arm64 server-build-hosts web-install web-dev web-lint web-test web-build clean demo
+.PHONY: init-local init-prod-secrets init-db-roles verify migrate migrate-release sync-gitee server-test server-vet server-build server-build-linux-amd64 server-build-linux-arm64 server-build-hosts web-install web-dev web-lint web-test web-build clean demo
 
 GO_CACHE ?= $(CURDIR)/.cache/go-build
 COMPOSE ?= docker compose --env-file .env -f deploy/docker-compose.yaml
@@ -31,10 +31,7 @@ migrate-release:
 		$(COMPOSE) exec -T $(PG_SERVICE) psql -v ON_ERROR_STOP=1 -U $(PG_USER) -d $(PG_DB) -f "/migrations/$$f" >/dev/null || exit 1; \
 	done < deploy/release/migrations.txt
 
-sync-github:
-	@bash scripts/sync-github.sh $(TAG)
-
-# 反向镜像：GitHub master（合并门禁）快进同步回 Gitee master，绝不 force push。
+# 镜像：GitHub master（合并门禁）快进同步回 Gitee master，绝不 force push。
 sync-gitee:
 	@bash scripts/sync-gitee.sh
 
