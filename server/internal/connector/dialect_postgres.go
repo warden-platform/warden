@@ -187,25 +187,30 @@ func (postgresDialect) ExplainPrefix() string { return "EXPLAIN (FORMAT JSON) " 
 // DefaultPostgresExplainCostLimits 返回 PostgreSQL 的成本阈值。
 //
 // PostgreSQL 的 cost 以「顺序读一页 = seq_page_cost(1.0)」为单位，
-// cpu_tuple_cost=0.01、random_page_cost=4.0；MySQL 的 query_cost 则是另一套
-// 单位，两者不可直接比较。实测同一份数据（10 万行、约 1250 页）上：
+// cpu_tuple_cost=0.01、random_page_cost=4.0；MySQL 的 query_cost 是另一套单位，
+// 两者不可直接比较。
 //
-//	MySQL 全表扫描 query_cost      ≈ 6500
-//	PostgreSQL Seq Scan Total Cost ≈ 2250
+// 标定方法：同一份数据（10 万行、637 页）、同一条
+// `SELECT customer, SUM(amount) FROM t WHERE amount > 100 GROUP BY customer
+// ORDER BY customer LIMIT 10` 上实测：
 //
-// 即 PG 的 cost 约为 MySQL 的 1/3。因此本组阈值按 MySQL 默认值放大 3 倍标定，
-// 行数阈值保持不变（行数在两个引擎上含义一致）。部署到新的数据规模前，
-// 应使用真实表重新标定本组常量。
+//	MySQL      EXPLAIN FORMAT=JSON     query_cost  = 10088.75
+//	PostgreSQL EXPLAIN (FORMAT JSON)   Total Cost  =  2338.07
+//
+// 比值约 4.3，因此本组 cost 阈值按 MySQL 默认值放大 4.3 倍，使两个引擎对同一份
+// 数据给出相近的放行/升级审批边界。行数阈值保持不变（行数在两个引擎上含义一致）。
+// 部署到新的数据规模或调过 cost 参数（seq_page_cost / random_page_cost）后，
+// 应重新标定本组常量。
 func DefaultPostgresExplainCostLimits() ExplainCostLimits {
 	return ExplainCostLimits{
 		HardRows:           100000,
 		SoftRows:           10000,
-		HardCost:           15000,
-		SoftCost:           1500,
+		HardCost:           21500,
+		SoftCost:           2150,
 		StructuralRows:     1000,
-		StructuralCost:     750,
+		StructuralCost:     1075,
 		BoundedSimpleRows:  10000,
-		BoundedSimpleCost:  3000,
+		BoundedSimpleCost:  4300,
 		BoundedSimpleLimit: 100,
 		AllowFullScan:      false,
 	}
