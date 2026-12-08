@@ -448,6 +448,9 @@ func (postgresDialect) DescribeTableConstraints(ctx context.Context, db *sql.DB,
 
 // DescribeTableInfo 返回 reltuples 估算行数。PostgreSQL 没有存储引擎与表级
 // 字符集，因此不返回 engine/charset/collation。
+//
+// reltuples 为 -1 表示该表从未被 ANALYZE/VACUUM 统计过，此时不返回
+// estimatedRows（返回 -1 会被误读成「没有行」），改用 statsUnavailable 标记。
 func (postgresDialect) DescribeTableInfo(ctx context.Context, db *sql.DB, schema, table string) (map[string]any, error) {
 	query := `SELECT COALESCE(c.reltuples, 0)::bigint
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -455,6 +458,9 @@ func (postgresDialect) DescribeTableInfo(ctx context.Context, db *sql.DB, schema
 	var estimatedRows int64
 	if err := db.QueryRowContext(ctx, query, schema, table).Scan(&estimatedRows); err != nil {
 		return nil, err
+	}
+	if estimatedRows < 0 {
+		return map[string]any{"statsUnavailable": true}, nil
 	}
 	return map[string]any{"estimatedRows": estimatedRows}, nil
 }

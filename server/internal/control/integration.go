@@ -799,6 +799,22 @@ func buildIntegration(connectorID string, input integrationInput) *domain.Integr
 		if len(allowedSchemas) > 0 {
 			scope["allowedSchemas"] = allowedSchemas
 		}
+		// 建库治理 scope 必须持久化：连接器侧 DatabaseRunner 依赖这些键决定
+		// 是否允许 CREATE SCHEMA/DATABASE 以及允许哪些字符集与排序规则。
+		// 之前这里漏写，导致 allowCreateSchemas 永远为 false，建库动作在任何
+		// 集成上都不可用。
+		if boolFromScope(input.Scope, "allowCreateSchemas") {
+			scope["allowCreateSchemas"] = true
+			if prefixes := stringSliceFromScope(input.Scope, "createSchemaNamePrefixes"); len(prefixes) > 0 {
+				scope["createSchemaNamePrefixes"] = prefixes
+			}
+			if charsets := stringSliceFromScope(input.Scope, "allowedCharsets"); len(charsets) > 0 {
+				scope["allowedCharsets"] = charsets
+			}
+			if collations := stringSliceFromScope(input.Scope, "allowedCollations"); len(collations) > 0 {
+				scope["allowedCollations"] = collations
+			}
+		}
 	}
 	profiles := make([]domain.IntegrationCredentialProfile, 0, len(input.CredentialProfiles))
 	for _, profile := range input.CredentialProfiles {

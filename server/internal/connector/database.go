@@ -775,7 +775,7 @@ func (r *DatabaseRunner) describeTableDetails(ctx context.Context, schema, table
 	}
 	detail["indexes"] = indexes
 	detail["constraints"] = constraints
-	for _, key := range []string{"engine", "collation", "charset", "estimatedRows", "dataLength", "statsUpdatedAt"} {
+	for _, key := range []string{"engine", "collation", "charset", "estimatedRows", "dataLength", "statsUpdatedAt", "statsUnavailable"} {
 		if value, ok := info[key]; ok {
 			detail[key] = value
 		}

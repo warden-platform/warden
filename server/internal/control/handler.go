@@ -724,7 +724,14 @@ func (h *Handler) CreateExecution(w http.ResponseWriter, r *http.Request) {
 	// target a parent resource but their "name" parameter names the NEW
 	// resource being created, so the generic name/namespace consistency
 	// check must be skipped.
+	//
+	// The preview half must be skipped as well: database.schema.create.preview
+	// and database.table.create.preview carry the same new-object name, and the
+	// create action requires the previewHash the preview returns. Skipping only
+	// ".create" made the preview unreachable, which made DDL creation unusable
+	// on every engine.
 	skipResourceIdentityValidation := strings.HasSuffix(act.Name, ".create") ||
+		strings.HasSuffix(act.Name, ".create.preview") ||
 		(act.ResourceType == "kubernetes_resource" && res.ResourceType == "namespace" &&
 			(act.Name == "kubernetes.resource.list" || (act.Name == "kubernetes.resource.preview" && fmt.Sprint(req.Parameters["operation"]) == "create")))
 	if !skipResourceIdentityValidation {
