@@ -13,18 +13,21 @@ type QueryTableRef struct {
 	Table  string
 }
 
-// RenderedQuery is a parameterized MySQL statement plus its driver arguments,
-// in placeholder order.
+// RenderedQuery is a parameterized statement plus its driver arguments, in
+// placeholder order.
 type RenderedQuery struct {
 	SQL  string
 	Args []any
 }
 
-// RenderMySQLQuery turns a canonical plan plus binding values into a
-// parameterized MySQL statement. resolveTable maps a resource id to its
+// RenderQuery turns a canonical plan plus binding values into a parameterized
+// statement for the given dialect. resolveTable maps a resource id to its
 // schema/table; every identifier comes from a validated AST node and every
-// value becomes a `?` placeholder argument.
-func RenderMySQLQuery(plan *QueryAST, bindings map[string]any, resolveTable func(resourceID string) (QueryTableRef, error)) (*RenderedQuery, error) {
+// value becomes a dialect placeholder argument.
+//
+// 本函数与引擎无关：标识符引用与占位符风格全部来自 dialect，因此新增数据库
+// 不需要改动渲染逻辑。
+func RenderQuery(dialect DatabaseDialect, plan *QueryAST, bindings map[string]any, resolveTable func(resourceID string) (QueryTableRef, error)) (*RenderedQuery, error) {
 	if plan == nil || len(plan.Sources) < 1 {
 		return nil, fmt.Errorf("query plan has no sources")
 	}
@@ -49,20 +52,20 @@ func RenderMySQLQuery(plan *QueryAST, bindings map[string]any, resolveTable func
 	b.WriteString("SELECT ")
 	selectParts := make([]string, 0, len(plan.Select))
 	for _, item := range plan.Select {
-		selectParts = append(selectParts, renderMySQLSelect(item))
+		selectParts = append(selectParts, renderSelect(dialect, item))
 	}
 	b.WriteString(strings.Join(selectParts, ", "))
 
 	b.WriteString(" FROM ")
-	b.WriteString(renderMySQLTable(tables[plan.Sources[0].Alias], plan.Sources[0].Alias))
+	b.WriteString(renderTable(dialect, tables[plan.Sources[0].Alias], plan.Sources[0].Alias))
 
 	for _, j := range plan.Joins {
 		b.WriteString(" ")
-		b.WriteString(renderMySQLJoin(j, tables))
+		b.WriteString(renderJoin(dialect, j, tables))
 	}
 
 	if plan.Where != nil {
-		where, err := renderMySQLPredicate(plan.Where, bindings, &args, true)
+		where, err := renderPredicate(dialect, plan.Where, bindings, &args, true)
 		if err != nil {
 			return nil, fmt.Errorf("where: %w", err)
 		}
@@ -73,7 +76,7 @@ func RenderMySQLQuery(plan *QueryAST, bindings map[string]any, resolveTable func
 	if len(plan.GroupBy) > 0 {
 		groupParts := make([]string, 0, len(plan.GroupBy))
 		for _, field := range plan.GroupBy {
-			groupParts = append(groupParts, renderMySQLField(field))
+			groupParts = append(groupParts, renderField(dialect, field))
 		}
 		b.WriteString(" GROUP BY ")
 		b.WriteString(strings.Join(groupParts, ", "))
@@ -82,7 +85,7 @@ func RenderMySQLQuery(plan *QueryAST, bindings map[string]any, resolveTable func
 	if len(plan.Having) > 0 {
 		havingParts := make([]string, 0, len(plan.Having))
 		for _, item := range plan.Having {
-			part, err := renderMySQLHaving(item, bindings, &args)
+			part, err := renderHaving(dialect, item, bindings, &args)
 			if err != nil {
 				return nil, fmt.Errorf("having: %w", err)
 			}
@@ -95,64 +98,65 @@ func RenderMySQLQuery(plan *QueryAST, bindings map[string]any, resolveTable func
 	if len(plan.OrderBy) > 0 {
 		orderParts := make([]string, 0, len(plan.OrderBy))
 		for _, item := range plan.OrderBy {
-			orderParts = append(orderParts, quoteMySQLIdentifier(item.OutputAlias)+" "+item.Direction)
+			orderParts = append(orderParts, dialect.QuoteIdentifier(item.OutputAlias)+" "+item.Direction)
 		}
 		b.WriteString(" ORDER BY ")
 		b.WriteString(strings.Join(orderParts, ", "))
 	}
 
 	if plan.Limit != nil {
-		b.WriteString(" LIMIT ?")
 		args = append(args, *plan.Limit)
+		b.WriteString(" LIMIT " + dialect.Placeholder(len(args)))
 	}
 
 	return &RenderedQuery{SQL: b.String(), Args: args}, nil
 }
 
-func renderMySQLTable(ref QueryTableRef, alias string) string {
-	return quoteMySQLIdentifier(ref.Schema) + "." + quoteMySQLIdentifier(ref.Table) + " AS " + quoteMySQLIdentifier(alias)
+func renderTable(dialect DatabaseDialect, ref QueryTableRef, alias string) string {
+	return dialect.QuoteIdentifier(ref.Schema) + "." + dialect.QuoteIdentifier(ref.Table) +
+		" AS " + dialect.QuoteIdentifier(alias)
 }
 
-func renderMySQLJoin(join QueryJoin, tables map[string]QueryTableRef) string {
+func renderJoin(dialect DatabaseDialect, join QueryJoin, tables map[string]QueryTableRef) string {
 	onParts := make([]string, 0, len(join.On))
 	for _, on := range join.On {
-		onParts = append(onParts, renderMySQLField(on.Left)+" "+mysqlComparison(on.Operator)+" "+renderMySQLField(on.Right))
+		onParts = append(onParts, renderField(dialect, on.Left)+" "+queryComparison(on.Operator)+" "+renderField(dialect, on.Right))
 	}
-	return join.Type + " JOIN " + renderMySQLTable(tables[join.Source.Alias], join.Source.Alias) +
+	return join.Type + " JOIN " + renderTable(dialect, tables[join.Source.Alias], join.Source.Alias) +
 		" ON " + strings.Join(onParts, " AND ")
 }
 
-func renderMySQLSelect(item QuerySelect) string {
+func renderSelect(dialect DatabaseDialect, item QuerySelect) string {
 	var expr string
 	if item.Aggregate != "" {
-		expr = renderMySQLAggregate(item.Aggregate, item.Distinct, item.Field)
+		expr = renderAggregate(dialect, item.Aggregate, item.Distinct, item.Field)
 	} else {
-		expr = renderMySQLField(*item.Field)
+		expr = renderField(dialect, *item.Field)
 	}
-	return expr + " AS " + quoteMySQLIdentifier(item.Alias)
+	return expr + " AS " + dialect.QuoteIdentifier(item.Alias)
 }
 
-func renderMySQLAggregate(aggregate string, distinct bool, field *QueryField) string {
+func renderAggregate(dialect DatabaseDialect, aggregate string, distinct bool, field *QueryField) string {
 	if field == nil {
 		return "COUNT(*)"
 	}
-	expr := renderMySQLField(*field)
+	expr := renderField(dialect, *field)
 	if distinct {
 		expr = "DISTINCT " + expr
 	}
 	return aggregate + "(" + expr + ")"
 }
 
-func renderMySQLField(field QueryField) string {
+func renderField(dialect DatabaseDialect, field QueryField) string {
 	if field.Column == "*" {
 		return "*"
 	}
-	return quoteMySQLIdentifier(field.Source) + "." + quoteMySQLIdentifier(field.Column)
+	return dialect.QuoteIdentifier(field.Source) + "." + dialect.QuoteIdentifier(field.Column)
 }
 
-func renderMySQLPredicate(p *QueryPredicate, bindings map[string]any, args *[]any, top bool) (string, error) {
+func renderPredicate(dialect DatabaseDialect, p *QueryPredicate, bindings map[string]any, args *[]any, top bool) (string, error) {
 	if p.Not != nil {
-		inner, err := renderMySQLPredicate(p.Not, bindings, args, false)
+		inner, err := renderPredicate(dialect, p.Not, bindings, args, false)
 		if err != nil {
 			return "", err
 		}
@@ -167,7 +171,7 @@ func renderMySQLPredicate(p *QueryPredicate, bindings map[string]any, args *[]an
 		}
 		parts := make([]string, 0, len(children))
 		for i := range children {
-			part, err := renderMySQLPredicate(&children[i], bindings, args, false)
+			part, err := renderPredicate(dialect, &children[i], bindings, args, false)
 			if err != nil {
 				return "", err
 			}
@@ -179,11 +183,11 @@ func renderMySQLPredicate(p *QueryPredicate, bindings map[string]any, args *[]an
 		}
 		return "(" + joined + ")", nil
 	}
-	return renderMySQLLeaf(p, bindings, args)
+	return renderPredicateLeaf(dialect, p, bindings, args)
 }
 
-func renderMySQLLeaf(p *QueryPredicate, bindings map[string]any, args *[]any) (string, error) {
-	column := renderMySQLField(*p.Field)
+func renderPredicateLeaf(dialect DatabaseDialect, p *QueryPredicate, bindings map[string]any, args *[]any) (string, error) {
+	column := renderField(dialect, *p.Field)
 	switch p.Operator {
 	case "is_null":
 		return column + " IS NULL", nil
@@ -201,7 +205,7 @@ func renderMySQLLeaf(p *QueryPredicate, bindings map[string]any, args *[]any) (s
 		placeholders := make([]string, 0, len(items))
 		for _, item := range items {
 			*args = append(*args, item)
-			placeholders = append(placeholders, "?")
+			placeholders = append(placeholders, dialect.Placeholder(len(*args)))
 		}
 		return column + " IN (" + strings.Join(placeholders, ",") + ")", nil
 	default:
@@ -210,18 +214,18 @@ func renderMySQLLeaf(p *QueryPredicate, bindings map[string]any, args *[]any) (s
 			return "", err
 		}
 		*args = append(*args, value)
-		return column + " " + mysqlComparison(p.Operator) + " ?", nil
+		return column + " " + queryComparison(p.Operator) + " " + dialect.Placeholder(len(*args)), nil
 	}
 }
 
-func renderMySQLHaving(item QueryHaving, bindings map[string]any, args *[]any) (string, error) {
-	expr := renderMySQLAggregate(item.Aggregate, item.Distinct, &item.Field)
+func renderHaving(dialect DatabaseDialect, item QueryHaving, bindings map[string]any, args *[]any) (string, error) {
+	expr := renderAggregate(dialect, item.Aggregate, item.Distinct, &item.Field)
 	value, err := havingBinding(item, bindings)
 	if err != nil {
 		return "", err
 	}
 	*args = append(*args, value)
-	return expr + " " + mysqlComparison(item.Operator) + " ?", nil
+	return expr + " " + queryComparison(item.Operator) + " " + dialect.Placeholder(len(*args)), nil
 }
 
 func leafBinding(p *QueryPredicate, bindings map[string]any) (any, error) {
@@ -246,7 +250,9 @@ func havingBinding(item QueryHaving, bindings map[string]any) (any, error) {
 	return item.Value, nil
 }
 
-func mysqlComparison(op string) string {
+// queryComparison maps the canonical operator vocabulary onto SQL comparison
+// operators. 该映射与引擎无关。
+func queryComparison(op string) string {
 	switch op {
 	case "eq":
 		return "="
@@ -265,8 +271,4 @@ func mysqlComparison(op string) string {
 	default:
 		return "="
 	}
-}
-
-func quoteMySQLIdentifier(value string) string {
-	return "`" + strings.ReplaceAll(value, "`", "``") + "`"
 }

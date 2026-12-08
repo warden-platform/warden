@@ -14,6 +14,7 @@ import (
 
 	"gitee.com/warden-platform/warden/server/internal/ai"
 	"gitee.com/warden-platform/warden/server/internal/config"
+	dbdialect "gitee.com/warden-platform/warden/server/internal/connector"
 	"gitee.com/warden-platform/warden/server/internal/domain"
 	"gitee.com/warden-platform/warden/server/internal/policy"
 	"gitee.com/warden-platform/warden/server/internal/storage/postgres"
@@ -2608,6 +2609,11 @@ func resourceActionAvailability(ctx context.Context, h *Handler, resource *domai
 		integration, err := h.integrations.GetByID(ctx, resource.IntegrationID)
 		if err != nil || integration == nil || integration.Status != domain.IntegrationActive {
 			return false, "INTEGRATION_NOT_ACTIVE", "Integration 未启用"
+		}
+		// 动作可用性按协议收窄：某个数据库方言没有实现的动作不能出现在
+		// 动作列表里，否则 Agent 会拿到一个注定失败的动作。
+		if !dbdialect.DatabaseProtocolSupportsAction(integration.Protocol, action.Name) {
+			return false, "UNSUPPORTED_PROTOCOL", "该 Integration 协议不支持此动作"
 		}
 		if available, code, reason := h3cInterfaceActionScopeAvailability(action.Name, integration.Scope); !available {
 			return false, code, reason

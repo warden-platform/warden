@@ -86,6 +86,15 @@ func TestDatabaseRunnerDescribesTableWithoutReadingRows(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2")).
 		WithArgs("public", "orders").WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable", "column_default", "ordinal_position"}).
 		AddRow("id", "bigint", "NO", "", 1).AddRow("status", "text", "YES", "", 2))
+	// PostgreSQL 现在也返回索引、约束与行数估算，因此 describe 会多打三条查询。
+	mock.ExpectQuery(regexp.QuoteMeta("FROM pg_class t")).
+		WithArgs("public", "orders").WillReturnRows(sqlmock.NewRows([]string{"relname", "indisunique", "indisprimary", "amname", "attname"}).
+		AddRow("orders_pkey", true, true, "btree", "id"))
+	mock.ExpectQuery(regexp.QuoteMeta("FROM information_schema.table_constraints tc")).
+		WithArgs("public", "orders").WillReturnRows(sqlmock.NewRows([]string{"constraint_name", "constraint_type", "column_name", "table_schema", "table_name", "column_name"}).
+		AddRow("orders_pkey", "PRIMARY KEY", "id", nil, nil, nil))
+	mock.ExpectQuery(regexp.QuoteMeta("COALESCE(c.reltuples, 0)::bigint")).
+		WithArgs("public", "orders").WillReturnRows(sqlmock.NewRows([]string{"reltuples"}).AddRow(int64(42)))
 	runner, err := NewDatabaseRunner(DatabaseConfig{Protocol: "postgresql", Endpoint: "postgresql://db.example.test/orders",
 		Username: "reader", Password: "password", AllowedSchemas: []string{"public"}, IntegrationID: "integration-1", DB: db})
 	if err != nil {
@@ -101,6 +110,12 @@ func TestDatabaseRunnerDescribesTableWithoutReadingRows(t *testing.T) {
 	columns, ok := result["columns"].([]map[string]any)
 	if !ok || len(columns) != 2 || columns[0]["name"] != "id" {
 		t.Fatalf("unexpected describe result: %#v", result)
+	}
+	if result["estimatedRows"] != int64(42) || result["rowCountEstimated"] != true {
+		t.Fatalf("PostgreSQL describe must report estimated rows: %#v", result)
+	}
+	if _, present := result["engine"]; present {
+		t.Fatalf("PostgreSQL has no storage engine and must not report one: %#v", result)
 	}
 	if lease.Provider != "DATABASE_CREDENTIAL_REFERENCE" {
 		t.Fatalf("unexpected lease: %#v", lease)

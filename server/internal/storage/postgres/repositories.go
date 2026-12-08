@@ -1156,10 +1156,13 @@ func upsertResource(ctx context.Context, db interface {
 			Scan(&res.ID, &res.CreatedAt, &res.UpdatedAt)
 	}
 	res.ManagementType = domain.ManagementConnector
+	// 原生（连接器自有）资源的 integration_id 恒为 NULL，冲突目标是
+	// uq_resources_native_identity 这个部分唯一索引。集成资源走
+	// UpsertFromSync / SyncSnapshot，不能落到这里，否则会与集成资源抢行。
 	query := `INSERT INTO resources (resource_type, external_id, name, namespace, connector_id, owner_team,
 		environment, status, labels, annotations, metadata, tenant_id)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		ON CONFLICT (connector_id, resource_type, external_id)
+		ON CONFLICT (connector_id, resource_type, external_id) WHERE integration_id IS NULL
 		DO UPDATE SET name=EXCLUDED.name, namespace=EXCLUDED.namespace, status=EXCLUDED.status,
 			labels=EXCLUDED.labels, annotations=EXCLUDED.annotations, metadata=EXCLUDED.metadata,
 			updated_at=now()
@@ -1174,21 +1177,35 @@ func upsertResource(ctx context.Context, db interface {
 // does NOT overwrite status or owner_team: admin-set DISABLED resources stay
 // disabled, and owner_team assignments survive sync. Only discovery-time fields
 // (external_id, labels, annotations, metadata) are refreshed.
+//
+// 冲突目标按「原生 / 集成」分开：集成资源的身份是
+// (connector_id, resource_type, external_id, integration_id)，因此同一连接器上
+// 两个集成上报同名 schema/table 会落成两行，互不覆盖。
 func (r *ResourceRepo) UpsertFromSync(ctx context.Context, res *domain.Resource) error {
 	tenantID := repositoryTenant(ctx)
-	query := `INSERT INTO resources (resource_type, external_id, name, namespace, connector_id, owner_team,
+	columns := `INSERT INTO resources (resource_type, external_id, name, namespace, connector_id, owner_team,
 		environment, status, labels, annotations, metadata, tenant_id, last_seen_at, sync_generation, integration_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now(),$13,nullif($14,'')::uuid)
-		ON CONFLICT (connector_id, resource_type, external_id)
-		DO UPDATE SET name=EXCLUDED.name, namespace=EXCLUDED.namespace,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now(),$13,nullif($14,'')::uuid)`
+	update := `DO UPDATE SET name=EXCLUDED.name, namespace=EXCLUDED.namespace,
 			labels=EXCLUDED.labels, annotations=EXCLUDED.annotations, metadata=EXCLUDED.metadata,
 			status=CASE
 				WHEN resources.status='DISABLED' AND resources.metadata->>'connectorDeleted' IS DISTINCT FROM 'true'
 				THEN resources.status ELSE 'ACTIVE'::resource_status END,
 			tenant_id=EXCLUDED.tenant_id,
-			integration_id=COALESCE(EXCLUDED.integration_id, resources.integration_id),
+			%s
 			last_seen_at=now(), sync_generation=EXCLUDED.sync_generation, updated_at=now()
 		RETURNING id, created_at, updated_at`
+	var query string
+	if res.IntegrationID == "" {
+		query = columns + `
+		ON CONFLICT (connector_id, resource_type, external_id) WHERE integration_id IS NULL
+		` + fmt.Sprintf(update, "")
+	} else {
+		// 集成分支必须直接赋值：COALESCE 会让后同步的集成改写别人的行。
+		query = columns + `
+		ON CONFLICT (connector_id, resource_type, external_id, integration_id) WHERE integration_id IS NOT NULL
+		` + fmt.Sprintf(update, "integration_id=EXCLUDED.integration_id,")
+	}
 	return r.pool.QueryRow(ctx, query,
 		res.ResourceType, res.ExternalID, res.Name, res.Namespace, res.ConnectorID,
 		res.OwnerTeam, res.Environment, res.Status, res.Labels, res.Annotations,
@@ -1232,7 +1249,9 @@ func (r *ResourceRepo) SyncSnapshot(ctx context.Context, connectorID, generation
 	deduplicated := make([]domain.Resource, 0, len(resources))
 	positions := make(map[string]int, len(resources))
 	for _, resource := range resources {
-		key := resource.ResourceType + "\x00" + resource.ExternalID
+		// 去重键必须带 integration_id：同一连接器上两个集成可以上报相同的
+		// (resource_type, external_id)，它们是两行不同的资源。
+		key := resource.ResourceType + "\x00" + resource.ExternalID + "\x00" + resource.IntegrationID
 		if position, exists := positions[key]; exists {
 			deduplicated[position] = resource
 			continue
@@ -1271,27 +1290,49 @@ func (r *ResourceRepo) SyncSnapshot(ctx context.Context, connectorID, generation
 		stats.Staged = int(copied)
 	}
 
-	command, err := tx.Exec(ctx, `INSERT INTO resources (resource_type, external_id, name, namespace, connector_id, owner_team,
+	// 一条 INSERT ... ON CONFLICT 只能有一个冲突目标，因此原生资源与集成资源
+	// 必须分成两条语句，各自命中对应的部分唯一索引。
+	insertPrefix := `INSERT INTO resources (resource_type, external_id, name, namespace, connector_id, owner_team,
 		environment, status, labels, annotations, metadata, tenant_id, last_seen_at, sync_generation, integration_id)
 		SELECT resource_type, external_id, name, namespace, connector_id::uuid, owner_team,
 			environment, status::resource_status, labels::jsonb, annotations::jsonb, metadata::jsonb,
 			tenant_id, now(), sync_generation, nullif(integration_id, '')::uuid
-		FROM resource_sync_stage
-		ON CONFLICT (connector_id, resource_type, external_id)
+		FROM resource_sync_stage WHERE %s
+		ON CONFLICT %s
 		DO UPDATE SET name=EXCLUDED.name, namespace=EXCLUDED.namespace,
 			labels=EXCLUDED.labels, annotations=EXCLUDED.annotations, metadata=EXCLUDED.metadata,
 			status=CASE
 				WHEN resources.status='DISABLED' AND resources.metadata->>'connectorDeleted' IS DISTINCT FROM 'true'
 				THEN resources.status ELSE 'ACTIVE'::resource_status END,
 			tenant_id=EXCLUDED.tenant_id,
-			integration_id=COALESCE(EXCLUDED.integration_id, resources.integration_id),
-			last_seen_at=now(), sync_generation=EXCLUDED.sync_generation, updated_at=now()`)
-	if err != nil {
-		return stats, err
+			%s
+			last_seen_at=now(), sync_generation=EXCLUDED.sync_generation, updated_at=now()`
+	statements := []struct {
+		where   string
+		conflict string
+		assign  string
+	}{
+		{
+			where:    "integration_id = ''",
+			conflict: "(connector_id, resource_type, external_id) WHERE integration_id IS NULL",
+			assign:   "",
+		},
+		{
+			where:    "integration_id <> ''",
+			conflict: "(connector_id, resource_type, external_id, integration_id) WHERE integration_id IS NOT NULL",
+			// 集成分支必须直接赋值：COALESCE 会让后同步的集成改写别人的行。
+			assign: "integration_id=EXCLUDED.integration_id,",
+		},
 	}
-	stats.Upserted = command.RowsAffected()
+	for _, statement := range statements {
+		command, err := tx.Exec(ctx, fmt.Sprintf(insertPrefix, statement.where, statement.conflict, statement.assign))
+		if err != nil {
+			return stats, err
+		}
+		stats.Upserted += command.RowsAffected()
+	}
 
-	command, err = tx.Exec(ctx, `UPDATE resources SET status='ORPHANED', updated_at=now()
+	command, err := tx.Exec(ctx, `UPDATE resources SET status='ORPHANED', updated_at=now()
 		WHERE connector_id=$1 AND status='ACTIVE' AND sync_generation IS DISTINCT FROM $2`, connectorID, generation)
 	if err != nil {
 		return stats, err

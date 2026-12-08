@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
-	"strings"
 )
 
-// ExplainResult is the cost summary extracted from EXPLAIN FORMAT=JSON. It feeds
-// the cost gate (§12.2) and the preview artifact (estimatedRows / estimatedCost).
+// ExplainResult is the cost summary extracted from a dialect's EXPLAIN JSON.
+// It feeds the cost gate (§12.2) and the preview artifact (estimatedRows /
+// estimatedCost). 各字段的语义由方言的 ParseExplain 决定，但闸门只依赖
+// 「估算行数 / 估算成本 / 是否全表扫描 / 是否需要额外缓冲」这四个信号。
 type ExplainResult struct {
 	EstimatedRows  float64
 	EstimatedCost  float64
@@ -29,6 +30,9 @@ const (
 
 // ExplainCostLimits is the policy thresholds for the cost gate. Production
 // defaults are conservative; a deployment may tighten them further.
+//
+// cost 阈值与引擎绑定：MySQL 的 query_cost 与 PostgreSQL 的 Total Cost 单位
+// 完全不同，必须由方言通过 CostLimits() 分别标定，不能共用同一组常量。
 type ExplainCostLimits struct {
 	HardRows           float64
 	SoftRows           float64
@@ -50,7 +54,8 @@ type QueryCostAssessment struct {
 	Reasons []string
 }
 
-// DefaultExplainCostLimits returns the production-default thresholds.
+// DefaultExplainCostLimits returns the MySQL production-default thresholds.
+// 它同时是 MySQL 方言 CostLimits() 的返回值；其他引擎必须提供自己的标定值。
 func DefaultExplainCostLimits() ExplainCostLimits {
 	return ExplainCostLimits{
 		HardRows:           100000,
@@ -140,61 +145,17 @@ func isBoundedSimpleQuery(res *ExplainResult, plan *QueryAST, limits ExplainCost
 	return true
 }
 
-// explainQuery runs EXPLAIN FORMAT=JSON for a rendered query. The rendered SQL
-// is interpolated to literals first: EXPLAIN over a server-side prepared
+// explainQuery runs the dialect's EXPLAIN over a rendered query. The rendered
+// SQL is interpolated to literals first: EXPLAIN over a server-side prepared
 // statement is unreliable across MySQL versions, and the values are validated
 // scalars from bindings, never raw SQL.
 func (r *DatabaseRunner) explainQuery(ctx context.Context, rendered *RenderedQuery) (*ExplainResult, error) {
-	explainSQL := "EXPLAIN FORMAT=JSON " + interpolateMySQL(rendered.SQL, rendered.Args)
-	var out string
+	explainSQL := r.dialect.ExplainPrefix() + r.dialect.Interpolate(rendered.SQL, rendered.Args)
+	var out []byte
 	if err := r.db.QueryRowContext(ctx, explainSQL).Scan(&out); err != nil {
 		return nil, err
 	}
-	return parseExplainJSON([]byte(out))
-}
-
-// parseExplainJSON extracts the cost signals that matter for the gate. It walks
-// the nested tree rather than pinning to a fixed shape, so it tolerates the
-// MySQL 5.7 / 8.0 layout differences.
-func parseExplainJSON(data []byte) (*ExplainResult, error) {
-	var root any
-	if err := json.Unmarshal(data, &root); err != nil {
-		return nil, err
-	}
-	res := &ExplainResult{}
-	var walk func(any)
-	walk = func(node any) {
-		switch value := node.(type) {
-		case map[string]any:
-			if cost, ok := parseExplainFloat(value["query_cost"]); ok && cost > res.EstimatedCost {
-				res.EstimatedCost = cost
-			}
-			if access, ok := value["access_type"].(string); ok && access != "" {
-				res.AccessTypes = append(res.AccessTypes, access)
-				if access == "ALL" {
-					res.FullScan = true
-				}
-			}
-			if rows, ok := parseExplainFloat(value["rows_examined_per_scan"]); ok && rows > res.EstimatedRows {
-				res.EstimatedRows = rows
-			}
-			if flag, ok := value["using_filesort"].(bool); ok && flag {
-				res.UsingFilesort = true
-			}
-			if flag, ok := value["using_temporary"].(bool); ok && flag {
-				res.UsingTempTable = true
-			}
-			for _, child := range value {
-				walk(child)
-			}
-		case []any:
-			for _, child := range value {
-				walk(child)
-			}
-		}
-	}
-	walk(root)
-	return res, nil
+	return r.dialect.ParseExplain(out)
 }
 
 func parseExplainFloat(value any) (float64, bool) {
@@ -212,101 +173,10 @@ func parseExplainFloat(value any) (float64, bool) {
 	}
 }
 
-// interpolateMySQL substitutes `?` placeholders with validated scalar literals,
-// skipping placeholders inside backtick identifiers and single-quoted strings
-// so an unusual column name can never be confused for a binding slot.
-func interpolateMySQL(sql string, args []any) string {
-	var b strings.Builder
-	argIndex := 0
-	inBacktick := false
-	inString := false
-	for i := 0; i < len(sql); i++ {
-		ch := sql[i]
-		switch {
-		case inBacktick:
-			b.WriteByte(ch)
-			if ch == '`' {
-				if i+1 < len(sql) && sql[i+1] == '`' {
-					b.WriteByte('`')
-					i++
-					continue
-				}
-				inBacktick = false
-			}
-		case inString:
-			b.WriteByte(ch)
-			if ch == '\\' && i+1 < len(sql) {
-				b.WriteByte(sql[i+1])
-				i++
-				continue
-			}
-			if ch == '\'' {
-				if i+1 < len(sql) && sql[i+1] == '\'' {
-					b.WriteByte('\'')
-					i++
-					continue
-				}
-				inString = false
-			}
-		default:
-			switch ch {
-			case '`':
-				inBacktick = true
-				b.WriteByte(ch)
-			case '\'':
-				inString = true
-				b.WriteByte(ch)
-			case '?':
-				if argIndex < len(args) {
-					b.WriteString(renderMySQLLiteral(args[argIndex]))
-					argIndex++
-				} else {
-					b.WriteByte(ch)
-				}
-			default:
-				b.WriteByte(ch)
-			}
-		}
-	}
-	return b.String()
-}
-
-func renderMySQLLiteral(value any) string {
-	switch number := value.(type) {
-	case nil:
-		return "NULL"
-	case bool:
-		if number {
-			return "TRUE"
-		}
-		return "FALSE"
-	case string:
-		return "'" + escapeMySQLString(number) + "'"
-	case int:
-		return strconv.Itoa(number)
-	case int32:
-		return strconv.FormatInt(int64(number), 10)
-	case int64:
-		return strconv.FormatInt(number, 10)
-	case float64:
-		return strconv.FormatFloat(number, 'g', -1, 64)
-	case json.Number:
-		return number.String()
-	default:
-		return "'" + escapeMySQLString(strings.TrimSpace(toJSONString(value))) + "'"
-	}
-}
-
 func toJSONString(value any) string {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return ""
 	}
 	return string(encoded)
-}
-
-func escapeMySQLString(value string) string {
-	value = strings.ReplaceAll(value, "\\", "\\\\")
-	value = strings.ReplaceAll(value, "'", "\\'")
-	return value
 }

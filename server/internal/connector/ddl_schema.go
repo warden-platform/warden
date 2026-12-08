@@ -6,43 +6,41 @@ import (
 	"strings"
 )
 
-const defaultSchemaCharset = "utf8mb4"
-
-var reservedSchemaNames = map[string]bool{
-	"information_schema": true, "mysql": true, "performance_schema": true, "sys": true,
-}
-
-// compileSchema validates a create-database request and returns the parameterized
-// DDL plus its fingerprint (name + charset + collation). It performs no writes.
-func (r *DatabaseRunner) compileSchema(spec SchemaCreateSpec) (string, string, error) {
-	if !validMySQLName(spec.Name) {
-		return "", "", fmt.Errorf("database name %q is not a valid MySQL identifier", spec.Name)
+// compileSchema validates a create-database request and returns the DDL
+// statement sequence plus its fingerprint. It performs no writes.
+func (r *DatabaseRunner) compileSchema(spec SchemaCreateSpec) ([]string, string, error) {
+	d := r.dialect
+	if !d.SupportsDDL() {
+		return nil, "", unsupportedProtocolActionError(d, "database.schema.create")
 	}
-	if reservedSchemaNames[strings.ToLower(spec.Name)] {
-		return "", "", fmt.Errorf("database name %q is reserved", spec.Name)
+	if !d.ValidIdentifier(spec.Name) {
+		return nil, "", fmt.Errorf("database name %q is not a valid %s identifier", spec.Name, d.DisplayName())
+	}
+	if d.ReservedSchemaName(spec.Name) {
+		return nil, "", fmt.Errorf("database name %q is reserved", spec.Name)
 	}
 	if err := r.checkCreateSchemaName(spec.Name); err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	charset := spec.CharacterSet
-	if charset == "" {
-		charset = defaultSchemaCharset
+	if !d.SupportsSchemaCharset() {
+		if spec.CharacterSet != "" || spec.Collation != "" {
+			return nil, "", fmt.Errorf("%s schemas do not accept characterSet or collation", d.DisplayName())
+		}
+	} else {
+		charset := spec.CharacterSet
+		if charset == "" {
+			charset = d.DefaultSchemaCharset()
+		}
+		if err := r.checkCharsetCollation(strings.ToLower(charset), spec.Collation); err != nil {
+			return nil, "", err
+		}
 	}
-	charset = strings.ToLower(charset)
-	if err := r.checkCharsetCollation(charset, spec.Collation); err != nil {
-		return "", "", err
+	statements, err := d.CompileSchemaDDL(spec)
+	if err != nil {
+		return nil, "", err
 	}
-	var b strings.Builder
-	b.WriteString("CREATE DATABASE ")
-	b.WriteString(quoteMySQLIdentifier(spec.Name))
-	b.WriteString(" CHARACTER SET ")
-	b.WriteString(charset)
-	if spec.Collation != "" {
-		b.WriteString(" COLLATE ")
-		b.WriteString(spec.Collation)
-	}
-	fingerprint := fingerprintString(spec.Name + "\x00" + charset + "\x00" + strings.ToLower(spec.Collation))
-	return b.String(), fingerprint, nil
+	fingerprint := fingerprintString(spec.Name + "\x00" + d.SchemaOptionsFingerprint(spec))
+	return statements, fingerprint, nil
 }
 
 // schemaPreview is the dry-run for create-database: it compiles the DDL and
@@ -53,7 +51,7 @@ func (r *DatabaseRunner) schemaPreview(ctx context.Context, parameters map[strin
 	if err := decodeDDLSpec(parameters, &spec); err != nil {
 		return nil, lease, err
 	}
-	ddl, fingerprint, err := r.compileSchema(spec)
+	statements, fingerprint, err := r.compileSchema(spec)
 	if err != nil {
 		return nil, lease, err
 	}
@@ -65,14 +63,14 @@ func (r *DatabaseRunner) schemaPreview(ctx context.Context, parameters map[strin
 		"name":         spec.Name,
 		"characterSet": spec.CharacterSet,
 		"collation":    spec.Collation,
-		"ddl":          ddl,
+		"ddl":          joinDDLStatements(statements),
 		"exists":       exists,
 		"previewHash":  fingerprint,
 	}, lease, nil
 }
 
 // createSchema executes the create-database DDL with idempotency (§14.1):
-// missing → create, present with equal charset/collation → idempotent success,
+// missing → create, present with equal options → idempotent success,
 // present but different → DATABASE_DEFINITION_CONFLICT.
 func (r *DatabaseRunner) createSchema(ctx context.Context, parameters map[string]any) (map[string]any, Lease, error) {
 	lease := r.leaseForDDL(parameters)
@@ -83,7 +81,7 @@ func (r *DatabaseRunner) createSchema(ctx context.Context, parameters map[string
 	if err := requirePreviewHash(parameters, "previewHash"); err != nil {
 		return nil, lease, err
 	}
-	ddl, fingerprint, err := r.compileSchema(spec)
+	statements, fingerprint, err := r.compileSchema(spec)
 	if err != nil {
 		return nil, lease, err
 	}
@@ -97,18 +95,18 @@ func (r *DatabaseRunner) createSchema(ctx context.Context, parameters map[string
 	if exists {
 		charset := spec.CharacterSet
 		if charset == "" {
-			charset = defaultSchemaCharset
+			charset = r.dialect.DefaultSchemaCharset()
 		}
 		if strings.ToLower(charset) == strings.ToLower(currentCharset) &&
 			(spec.Collation == "" || strings.ToLower(spec.Collation) == strings.ToLower(currentCollation)) {
-			return map[string]any{"name": spec.Name, "idempotentReplay": true, "ddl": ddl}, lease, nil
+			return map[string]any{"name": spec.Name, "idempotentReplay": true, "ddl": joinDDLStatements(statements)}, lease, nil
 		}
 		return nil, lease, fmt.Errorf("DATABASE_DEFINITION_CONFLICT: database %q exists with a different definition", spec.Name)
 	}
-	if _, err := r.poolFor("database.schema.create").ExecContext(ctx, ddl); err != nil {
+	if err := r.execDDL(ctx, "database.schema.create", statements); err != nil {
 		return nil, lease, err
 	}
-	return map[string]any{"name": spec.Name, "ddl": ddl, "created": true}, lease, nil
+	return map[string]any{"name": spec.Name, "ddl": joinDDLStatements(statements), "created": true}, lease, nil
 }
 
 func (r *DatabaseRunner) schemaExists(ctx context.Context, name string) (bool, error) {
@@ -117,10 +115,8 @@ func (r *DatabaseRunner) schemaExists(ctx context.Context, name string) (bool, e
 }
 
 func (r *DatabaseRunner) schemaCurrent(ctx context.Context, name string) (string, string, bool, error) {
-	query := `SELECT COALESCE(DEFAULT_CHARACTER_SET_NAME,''), COALESCE(DEFAULT_COLLATION_NAME,'')
-		FROM information_schema.schemata WHERE schema_name=?`
 	var charset, collation string
-	err := r.poolFor("database.schema.create").QueryRowContext(ctx, query, name).Scan(&charset, &collation)
+	err := r.poolFor("database.schema.create").QueryRowContext(ctx, r.dialect.SchemaCurrentSQL(), name).Scan(&charset, &collation)
 	if err != nil {
 		if isNoRows(err) {
 			return "", "", false, nil

@@ -66,7 +66,7 @@ func TestRenderMySQLQueryGolden(t *testing.T) {
 	if hash == "" {
 		t.Fatal("expected non-empty plan hash")
 	}
-	rendered, err := RenderMySQLQuery(plan, exampleAST().Bindings, exampleResolver())
+	rendered, err := RenderQuery(mysqlDialect{}, plan, exampleAST().Bindings, exampleResolver())
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestRenderEscapesBacktickIdentifier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonicalize: %v", err)
 	}
-	rendered, err := RenderMySQLQuery(plan, nil, func(string) (QueryTableRef, error) {
+	rendered, err := RenderQuery(mysqlDialect{}, plan, nil, func(string) (QueryTableRef, error) {
 		return QueryTableRef{Schema: "s", Table: "t"}, nil
 	})
 	if err != nil {
@@ -211,7 +211,7 @@ func TestRenderAllValuesArePlaceholders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonicalize: %v", err)
 	}
-	rendered, err := RenderMySQLQuery(plan, exampleAST().Bindings, exampleResolver())
+	rendered, err := RenderQuery(mysqlDialect{}, plan, exampleAST().Bindings, exampleResolver())
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestRenderCountDistinct(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonicalize: %v", err)
 	}
-	rendered, err := RenderMySQLQuery(plan, nil, func(string) (QueryTableRef, error) {
+	rendered, err := RenderQuery(mysqlDialect{}, plan, nil, func(string) (QueryTableRef, error) {
 		return QueryTableRef{Schema: "s", Table: "t"}, nil
 	})
 	if err != nil {

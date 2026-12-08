@@ -32,7 +32,7 @@ func insertDiagnosticResource(t *testing.T, pool *pgxpool.Pool, name, namespace,
 	var resourceID string
 	err = pool.QueryRow(ctx, `INSERT INTO resources (resource_type, external_id, name, namespace, connector_id, environment, status, tenant_id)
 		VALUES ('deployment', $1, $2, $3, $4, $5, 'ACTIVE', 'platform')
-		ON CONFLICT (connector_id, resource_type, external_id) DO UPDATE SET environment=EXCLUDED.environment, status='ACTIVE'
+		ON CONFLICT (connector_id, resource_type, external_id) WHERE integration_id IS NULL DO UPDATE SET environment=EXCLUDED.environment, status='ACTIVE'
 		RETURNING id`, "ext-"+name, name, namespace, connectorID, environment).Scan(&resourceID)
 	if err != nil {
 		t.Fatalf("insert diagnostic resource: %v", err)
