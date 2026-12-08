@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"gitee.com/warden-platform/warden/server/internal/connector"
 	"gitee.com/warden-platform/warden/server/internal/domain"
 )
 
@@ -432,7 +433,7 @@ func validateIntegration(input integrationInput) error {
 	}
 	if len(input.CredentialProfiles) > 0 {
 		protocol := strings.ToLower(strings.TrimSpace(input.Protocol))
-		if protocol != "mysql" && protocol != "postgresql" {
+		if _, ok := connector.LookupDatabaseDialect(protocol); !ok {
 			return &configError{"只有数据库集成支持凭证 Profile"}
 		}
 	}
@@ -441,8 +442,6 @@ func validateIntegration(input integrationInput) error {
 		return validateJenkinsIntegration(input)
 	case "grafana":
 		return validateGrafanaIntegration(input)
-	case "postgresql", "mysql":
-		return validateDatabaseIntegration(input)
 	case "huaweicloud":
 		return validateHuaweiCloudIntegration(input)
 	case "aliyun_sls":
@@ -450,6 +449,10 @@ func validateIntegration(input integrationInput) error {
 	case "h3c_comware_ssh":
 		return validateH3CIntegration(input)
 	default:
+		// 数据库协议由连接器方言注册表决定，新增引擎不需要改这里。
+		if _, ok := connector.LookupDatabaseDialect(strings.ToLower(strings.TrimSpace(input.Protocol))); ok {
+			return validateDatabaseIntegration(input)
+		}
 		return &configError{"不支持的 Integration 协议: " + input.Protocol}
 	}
 }
@@ -664,32 +667,17 @@ func validateHuaweiCloudIntegration(input integrationInput) error {
 
 func validateDatabaseIntegration(input integrationInput) error {
 	protocol := strings.ToLower(strings.TrimSpace(input.Protocol))
+	dialect, ok := connector.LookupDatabaseDialect(protocol)
+	if !ok {
+		return &configError{"不支持的数据库协议: " + input.Protocol}
+	}
 	endpoint, err := url.Parse(strings.TrimSpace(input.Endpoint))
 	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.Fragment != "" {
 		return &configError{"数据库 Endpoint 必须是无凭据和 Fragment 的绝对 URL"}
 	}
-	switch protocol {
-	case "postgresql":
-		if endpoint.Scheme != "postgresql" && endpoint.Scheme != "postgres" {
-			return &configError{"PostgreSQL Endpoint 必须使用 postgresql://"}
-		}
-		for key := range endpoint.Query() {
-			if key != "sslmode" && key != "connect_timeout" {
-				return &configError{"PostgreSQL Endpoint 仅允许 sslmode 和 connect_timeout 参数"}
-			}
-		}
-	case "mysql":
-		if endpoint.Scheme != "mysql" {
-			return &configError{"MySQL Endpoint 必须使用 mysql://"}
-		}
-		for key := range endpoint.Query() {
-			if key != "tls" {
-				return &configError{"MySQL Endpoint 仅允许 tls 参数"}
-			}
-		}
-		if tls := endpoint.Query().Get("tls"); tls != "" && tls != "true" && tls != "false" {
-			return &configError{"MySQL tls 参数只能是 true 或 false"}
-		}
+	// scheme 与 query 参数白名单由方言校验，新增引擎不需要在这里加分支。
+	if err := dialect.ValidateEndpoint(endpoint); err != nil {
+		return &configError{err.Error()}
 	}
 	if strings.TrimSpace(input.Username) == "" || len(input.Username) > 255 {
 		return &configError{"数据库用户名不能为空且不能超过 255 个字符"}
@@ -759,11 +747,6 @@ func buildIntegration(connectorID string, input integrationInput) *domain.Integr
 		if len(allowedDashboards) > 0 {
 			scope["allowedDashboards"] = allowedDashboards
 		}
-	case "postgresql", "mysql":
-		allowedSchemas := stringSliceFromScope(input.Scope, "allowedSchemas")
-		if len(allowedSchemas) > 0 {
-			scope["allowedSchemas"] = allowedSchemas
-		}
 	case "huaweicloud":
 		allowedServices := stringSliceFromScope(input.Scope, "allowedServices")
 		if len(allowedServices) > 0 {
@@ -808,6 +791,29 @@ func buildIntegration(connectorID string, input integrationInput) *domain.Integr
 				normalized = append(normalized, strings.TrimSpace(interfaceName))
 			}
 			scope["protectedInterfaces"] = normalized
+		}
+	}
+	// 数据库协议的 scope 键由方言注册表决定，新增引擎不需要改这里。
+	if _, ok := connector.LookupDatabaseDialect(protocol); ok {
+		allowedSchemas := stringSliceFromScope(input.Scope, "allowedSchemas")
+		if len(allowedSchemas) > 0 {
+			scope["allowedSchemas"] = allowedSchemas
+		}
+		// 建库治理 scope 必须持久化：连接器侧 DatabaseRunner 依赖这些键决定
+		// 是否允许 CREATE SCHEMA/DATABASE 以及允许哪些字符集与排序规则。
+		// 之前这里漏写，导致 allowCreateSchemas 永远为 false，建库动作在任何
+		// 集成上都不可用。
+		if boolFromScope(input.Scope, "allowCreateSchemas") {
+			scope["allowCreateSchemas"] = true
+			if prefixes := stringSliceFromScope(input.Scope, "createSchemaNamePrefixes"); len(prefixes) > 0 {
+				scope["createSchemaNamePrefixes"] = prefixes
+			}
+			if charsets := stringSliceFromScope(input.Scope, "allowedCharsets"); len(charsets) > 0 {
+				scope["allowedCharsets"] = charsets
+			}
+			if collations := stringSliceFromScope(input.Scope, "allowedCollations"); len(collations) > 0 {
+				scope["allowedCollations"] = collations
+			}
 		}
 	}
 	profiles := make([]domain.IntegrationCredentialProfile, 0, len(input.CredentialProfiles))

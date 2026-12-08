@@ -2,17 +2,22 @@ package connector
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"regexp"
+	"sort"
 	"strings"
 )
 
 // DDL specs are the structured inputs to the create-database / create-table
 // actions. They are decoded strictly (unknown fields rejected) and every
-// identifier/type/option is validated against a fixed whitelist before any DDL
-// string is assembled (§7, §8). Free-form DDL fragments are never accepted.
+// identifier/type/option is validated before any DDL string is assembled
+// (§7, §8). Free-form DDL fragments are never accepted.
+//
+// 本文件只承载与引擎无关的部分：规格定义、结构校验、指纹。标识符规则、列类型
+// 映射与 CREATE 语句的拼装全部由 DatabaseDialect 提供。
 
 type ColumnTypeSpec struct {
 	Kind      string `json:"kind"`
@@ -71,14 +76,6 @@ type SchemaCreateSpec struct {
 	PreviewExecution string `json:"previewExecutionId,omitempty"`
 }
 
-var mysqlIdentifierPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]{0,63}$`)
-
-// validMySQLName rejects names that are not safe to use as an identifier even
-// when backtick-quoted, matching MySQL/Warden naming rules (§7).
-func validMySQLName(name string) bool {
-	return mysqlIdentifierPattern.MatchString(name)
-}
-
 func decodeDDLSpec(parameters map[string]any, target any) error {
 	data, err := json.Marshal(parameters)
 	if err != nil {
@@ -95,87 +92,114 @@ func decodeDDLSpec(parameters map[string]any, target any) error {
 	return nil
 }
 
-// renderColumnType emits the canonical SQL type for a validated column type.
-// validateColumnType must be called first.
-func renderColumnType(t ColumnTypeSpec) string {
-	switch t.Kind {
-	case "TINYINT", "SMALLINT", "INT", "BIGINT":
-		if t.Unsigned {
-			return t.Kind + " UNSIGNED"
-		}
-		return t.Kind
-	case "DECIMAL":
-		if t.Scale > 0 {
-			return fmt.Sprintf("DECIMAL(%d,%d)", t.Precision, t.Scale)
-		}
-		return fmt.Sprintf("DECIMAL(%d)", t.Precision)
-	case "CHAR", "VARCHAR", "BINARY", "VARBINARY":
-		return fmt.Sprintf("%s(%d)", t.Kind, t.Length)
-	case "DATETIME", "TIMESTAMP":
-		if t.Precision > 0 {
-			return fmt.Sprintf("%s(%d)", t.Kind, t.Precision)
-		}
-		return t.Kind
-	default:
-		return t.Kind
+// indexDirection normalizes an index column direction. 空值默认 ASC。
+func indexDirection(direction string) string {
+	normalized := strings.ToUpper(strings.TrimSpace(direction))
+	if normalized == "" {
+		return "ASC"
 	}
+	return normalized
 }
 
-func validateColumnType(t ColumnTypeSpec) error {
-	switch t.Kind {
-	case "TINYINT", "SMALLINT", "INT", "BIGINT":
-		if t.Length != 0 || t.Precision != 0 || t.Scale != 0 {
-			return fmt.Errorf("type %s does not accept length/precision/scale", t.Kind)
+func requireKnownColumns(columns []string, known map[string]bool) error {
+	if len(columns) < 1 {
+		return fmt.Errorf("must reference at least one column")
+	}
+	for _, column := range columns {
+		if !known[column] {
+			return fmt.Errorf("references unknown column %q", column)
 		}
-	case "DECIMAL":
-		if t.Precision < 1 || t.Precision > 65 {
-			return fmt.Errorf("DECIMAL precision must be between 1 and 65")
-		}
-		if t.Scale < 0 || t.Scale > 30 || t.Scale > t.Precision {
-			return fmt.Errorf("DECIMAL scale must be between 0 and 30 and not exceed precision")
-		}
-		if t.Unsigned {
-			return fmt.Errorf("DECIMAL does not accept unsigned")
-		}
-	case "CHAR":
-		if t.Length < 1 || t.Length > 255 {
-			return fmt.Errorf("CHAR length must be between 1 and 255")
-		}
-	case "VARCHAR":
-		if t.Length < 1 || t.Length > 16383 {
-			return fmt.Errorf("VARCHAR length must be between 1 and 16383")
-		}
-	case "BINARY", "VARBINARY":
-		if t.Length < 1 || t.Length > 16383 {
-			return fmt.Errorf("%s length must be between 1 and 16383", t.Kind)
-		}
-	case "TEXT", "DATE", "BOOLEAN", "JSON":
-		if t.Length != 0 || t.Precision != 0 || t.Scale != 0 || t.Unsigned {
-			return fmt.Errorf("type %s does not accept modifiers", t.Kind)
-		}
-	case "DATETIME", "TIMESTAMP":
-		if t.Precision < 0 || t.Precision > 6 {
-			return fmt.Errorf("%s precision must be between 0 and 6", t.Kind)
-		}
-		if t.Unsigned || t.Length != 0 || t.Scale != 0 {
-			return fmt.Errorf("type %s does not accept these modifiers", t.Kind)
-		}
-	default:
-		return fmt.Errorf("unsupported column type %q", t.Kind)
 	}
 	return nil
 }
 
-// normalizeColumnType folds a stored information_schema COLUMN_TYPE into the
-// same canonical form emitColumnType produces, so target and live definitions
-// can be compared for fingerprinting.
-func normalizeColumnType(value string) string {
-	value = strings.ToUpper(strings.TrimSpace(value))
-	value = strings.Join(strings.Fields(value), " ")
-	// BOOLEAN is stored by MySQL as tinyint(1).
-	if value == "BOOLEAN" {
-		return "TINYINT(1)"
+// tableFingerprint 是目标定义与线上定义共用的规范化结构。options 由方言提供，
+// 因此 MySQL 的 engine/charset/collation 与 PostgreSQL 的「无选项」可以走同一套
+// 比较逻辑。
+type tableFingerprint struct {
+	columns    []columnSig
+	primaryKey []string
+	indexes    []indexSig
+	options    string
+}
+
+type columnSig struct {
+	name          string
+	typ           string
+	nullable      bool
+	autoIncrement bool
+}
+
+type indexSig struct {
+	name    string
+	unique  bool
+	columns []string
+}
+
+func (f tableFingerprint) canonical() string {
+	var b strings.Builder
+	for _, column := range f.columns {
+		b.WriteString("c:")
+		b.WriteString(column.name)
+		b.WriteString("=")
+		b.WriteString(column.typ)
+		b.WriteString(":")
+		b.WriteString(boolToken(column.nullable))
+		b.WriteString(":")
+		b.WriteString(boolToken(column.autoIncrement))
+		b.WriteString("\n")
 	}
-	// MySQL reports unsigned ints as "bigint unsigned" already; ensure parens.
-	return value
+	b.WriteString("pk:")
+	b.WriteString(strings.Join(f.primaryKey, ","))
+	b.WriteString("\n")
+	sort.Slice(f.indexes, func(i, j int) bool { return f.indexes[i].name < f.indexes[j].name })
+	for _, index := range f.indexes {
+		b.WriteString("i:")
+		b.WriteString(index.name)
+		b.WriteString("=")
+		b.WriteString(boolToken(index.unique))
+		b.WriteString(":")
+		b.WriteString(strings.Join(index.columns, ","))
+		b.WriteString("\n")
+	}
+	b.WriteString("o:")
+	b.WriteString(f.options)
+	return b.String()
+}
+
+func boolToken(value bool) string {
+	if value {
+		return "1"
+	}
+	return "0"
+}
+
+func stringSlice(value any) []string {
+	switch items := value.(type) {
+	case []string:
+		return items
+	case []any:
+		result := make([]string, 0, len(items))
+		for _, item := range items {
+			if text, ok := item.(string); ok {
+				result = append(result, text)
+			}
+		}
+		return result
+	default:
+		return nil
+	}
+}
+
+func fingerprintString(canonical string) string {
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])
+}
+
+func requirePreviewHash(parameters map[string]any, key string) error {
+	_, err := requiredString(parameters, key)
+	if err != nil {
+		return fmt.Errorf("a preview is required before this change")
+	}
+	return nil
 }

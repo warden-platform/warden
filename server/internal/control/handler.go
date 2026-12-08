@@ -14,6 +14,7 @@ import (
 
 	"gitee.com/warden-platform/warden/server/internal/ai"
 	"gitee.com/warden-platform/warden/server/internal/config"
+	dbdialect "gitee.com/warden-platform/warden/server/internal/connector"
 	"gitee.com/warden-platform/warden/server/internal/domain"
 	"gitee.com/warden-platform/warden/server/internal/policy"
 	"gitee.com/warden-platform/warden/server/internal/storage/postgres"
@@ -723,7 +724,14 @@ func (h *Handler) CreateExecution(w http.ResponseWriter, r *http.Request) {
 	// target a parent resource but their "name" parameter names the NEW
 	// resource being created, so the generic name/namespace consistency
 	// check must be skipped.
+	//
+	// The preview half must be skipped as well: database.schema.create.preview
+	// and database.table.create.preview carry the same new-object name, and the
+	// create action requires the previewHash the preview returns. Skipping only
+	// ".create" made the preview unreachable, which made DDL creation unusable
+	// on every engine.
 	skipResourceIdentityValidation := strings.HasSuffix(act.Name, ".create") ||
+		strings.HasSuffix(act.Name, ".create.preview") ||
 		(act.ResourceType == "kubernetes_resource" && res.ResourceType == "namespace" &&
 			(act.Name == "kubernetes.resource.list" || (act.Name == "kubernetes.resource.preview" && fmt.Sprint(req.Parameters["operation"]) == "create")))
 	if !skipResourceIdentityValidation {
@@ -2608,6 +2616,11 @@ func resourceActionAvailability(ctx context.Context, h *Handler, resource *domai
 		integration, err := h.integrations.GetByID(ctx, resource.IntegrationID)
 		if err != nil || integration == nil || integration.Status != domain.IntegrationActive {
 			return false, "INTEGRATION_NOT_ACTIVE", "Integration 未启用"
+		}
+		// 动作可用性按协议收窄：某个数据库方言没有实现的动作不能出现在
+		// 动作列表里，否则 Agent 会拿到一个注定失败的动作。
+		if !dbdialect.DatabaseProtocolSupportsAction(integration.Protocol, action.Name) {
+			return false, "UNSUPPORTED_PROTOCOL", "该 Integration 协议不支持此动作"
 		}
 		if available, code, reason := h3cInterfaceActionScopeAvailability(action.Name, integration.Scope); !available {
 			return false, code, reason

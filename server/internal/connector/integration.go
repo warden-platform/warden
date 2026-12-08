@@ -121,8 +121,6 @@ func integrationResourceTypes(protocol string) []string {
 		return JenkinsResourceTypes
 	case "grafana":
 		return GrafanaResourceTypes
-	case "postgresql", "mysql":
-		return DatabaseResourceTypes
 	case "huaweicloud":
 		return HuaweiCloudResourceTypes
 	case "aliyun_sls":
@@ -130,6 +128,10 @@ func integrationResourceTypes(protocol string) []string {
 	case "h3c_comware_ssh":
 		return H3CResourceTypes
 	default:
+		// 数据库协议由方言注册表决定，新增引擎不需要改这里。
+		if _, ok := LookupDatabaseDialect(protocol); ok {
+			return DatabaseResourceTypes
+		}
 		return nil
 	}
 }
@@ -167,29 +169,6 @@ func materializeIntegration(ctx context.Context, runner *MultiRunner, ig domain.
 			return err
 		}
 		runner.SetIntegrationProvider(ig.ID, provider)
-		return nil
-	case "postgresql", "mysql":
-		profiles := make(map[string]DatabaseCredentialProfile, len(ig.CredentialProfiles))
-		for _, profile := range ig.CredentialProfiles {
-			profileToken, err := resolve(ctx, profile.CredentialRef, ig.ID)
-			if err != nil {
-				return fmt.Errorf("integration %s: read credential profile %s: %w", ig.ID, profile.Name, err)
-			}
-			profiles[profile.Name] = DatabaseCredentialProfile{Username: profile.Username, Password: strings.TrimSpace(profileToken)}
-		}
-		databaseRunner, err := NewDatabaseRunner(DatabaseConfig{
-			Protocol: ig.Protocol, Endpoint: ig.Endpoint, Username: ig.Username, Password: token,
-			AllowedSchemas: stringSliceFromScopeKey(ig.Scope, "allowedSchemas"), AllowAll: boolFromScopeKey(ig.Scope, "allowAll"), IntegrationID: ig.ID,
-			CredentialProfiles:       profiles,
-			AllowCreateSchemas:       boolFromScopeKey(ig.Scope, "allowCreateSchemas"),
-			CreateSchemaNamePrefixes: stringSliceFromScopeKey(ig.Scope, "createSchemaNamePrefixes"),
-			AllowedCharsets:          stringSliceFromScopeKey(ig.Scope, "allowedCharsets"),
-			AllowedCollations:        stringSliceFromScopeKey(ig.Scope, "allowedCollations"),
-		})
-		if err != nil {
-			return err
-		}
-		runner.SetIntegration(ig.ID, databaseRunner, resourceTypes...)
 		return nil
 	case "huaweicloud":
 		accessKey, secretKey, err := ParseHuaweiCloudCredential(token)
@@ -250,8 +229,37 @@ func materializeIntegration(ctx context.Context, runner *MultiRunner, ig domain.
 		runner.SetIntegration(ig.ID, networkRunner, resourceTypes...)
 		return nil
 	default:
+		// 数据库协议由方言注册表决定，新增引擎不需要改这里。
+		if _, ok := LookupDatabaseDialect(ig.Protocol); ok {
+			return materializeDatabaseIntegration(ctx, runner, ig, token, resolve, resourceTypes)
+		}
 		return fmt.Errorf("unsupported integration protocol %q", ig.Protocol)
 	}
+}
+
+func materializeDatabaseIntegration(ctx context.Context, runner *MultiRunner, ig domain.Integration, token string, resolve CredentialResolver, resourceTypes []string) error {
+	profiles := make(map[string]DatabaseCredentialProfile, len(ig.CredentialProfiles))
+	for _, profile := range ig.CredentialProfiles {
+		profileToken, err := resolve(ctx, profile.CredentialRef, ig.ID)
+		if err != nil {
+			return fmt.Errorf("integration %s: read credential profile %s: %w", ig.ID, profile.Name, err)
+		}
+		profiles[profile.Name] = DatabaseCredentialProfile{Username: profile.Username, Password: strings.TrimSpace(profileToken)}
+	}
+	databaseRunner, err := NewDatabaseRunner(DatabaseConfig{
+		Protocol: ig.Protocol, Endpoint: ig.Endpoint, Username: ig.Username, Password: token,
+		AllowedSchemas: stringSliceFromScopeKey(ig.Scope, "allowedSchemas"), AllowAll: boolFromScopeKey(ig.Scope, "allowAll"), IntegrationID: ig.ID,
+		CredentialProfiles:       profiles,
+		AllowCreateSchemas:       boolFromScopeKey(ig.Scope, "allowCreateSchemas"),
+		CreateSchemaNamePrefixes: stringSliceFromScopeKey(ig.Scope, "createSchemaNamePrefixes"),
+		AllowedCharsets:          stringSliceFromScopeKey(ig.Scope, "allowedCharsets"),
+		AllowedCollations:        stringSliceFromScopeKey(ig.Scope, "allowedCollations"),
+	})
+	if err != nil {
+		return err
+	}
+	runner.SetIntegration(ig.ID, databaseRunner, resourceTypes...)
+	return nil
 }
 
 func huaweiRegionPolicyFromScope(scope map[string]any) (string, []string, []string) {

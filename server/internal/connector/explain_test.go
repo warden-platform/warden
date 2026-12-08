@@ -26,7 +26,7 @@ func TestParseExplainJSON(t *testing.T) {
 			}]
 		}
 	}`)
-	res, err := parseExplainJSON(payload)
+	res, err := mysqlDialect{}.ParseExplain(payload)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestEvaluateQueryCostDoesNotLetLimitHideNearHardCost(t *testing.T) {
 
 func TestInterpolateMySQL(t *testing.T) {
 	sql := "SELECT x FROM t WHERE a = ? AND b = ?"
-	got := interpolateMySQL(sql, []any{1, "o'clock"})
+	got := mysqlDialect{}.Interpolate(sql, []any{1, "o'clock"})
 	want := "SELECT x FROM t WHERE a = 1 AND b = 'o\\'clock'"
 	if got != want {
 		t.Errorf("interpolate:\n got: %s\nwant: %s", got, want)
@@ -170,7 +170,7 @@ func TestInterpolateMySQL(t *testing.T) {
 
 func TestInterpolateMySQLSkipsBacktickQuestion(t *testing.T) {
 	sql := "SELECT `?weird` FROM t WHERE a = ?"
-	got := interpolateMySQL(sql, []any{5})
+	got := mysqlDialect{}.Interpolate(sql, []any{5})
 	if !strings.Contains(got, "`?weird`") {
 		t.Errorf("backtick identifier altered: %s", got)
 	}
@@ -180,9 +180,95 @@ func TestInterpolateMySQLSkipsBacktickQuestion(t *testing.T) {
 }
 
 func TestInterpolateMySQLNullAndBool(t *testing.T) {
-	got := interpolateMySQL("WHERE a = ? AND b = ? AND c = ?", []any{nil, true, false})
+	got := mysqlDialect{}.Interpolate("WHERE a = ? AND b = ? AND c = ?", []any{nil, true, false})
 	want := "WHERE a = NULL AND b = TRUE AND c = FALSE"
 	if got != want {
 		t.Errorf("interpolate:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestParsePostgresExplainJSON(t *testing.T) {
+	payload := []byte(`[{"Plan":{
+		"Node Type":"Sort",
+		"Total Cost":2250.42,
+		"Plan Rows":12000,
+		"Plans":[{"Node Type":"Seq Scan","Total Cost":2240.00,"Plan Rows":12000,
+			"Relation Name":"orders","Filter":"(amount > 100)"}]
+	}}]`)
+	res, err := postgresDialect{}.ParseExplain(payload)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if res.EstimatedCost != 2250.42 {
+		t.Errorf("cost = %v, want 2250.42", res.EstimatedCost)
+	}
+	if res.EstimatedRows != 12000 {
+		t.Errorf("rows = %v, want 12000", res.EstimatedRows)
+	}
+	if !res.FullScan {
+		t.Error("expected Seq Scan to be reported as a full scan")
+	}
+	if !res.UsingFilesort {
+		t.Error("expected Sort node to be reported as filesort")
+	}
+	if res.UsingTempTable {
+		t.Error("did not expect a temporary-table signal")
+	}
+	seen := map[string]bool{}
+	for _, access := range res.AccessTypes {
+		seen[access] = true
+	}
+	if !seen["Sort"] || !seen["Seq Scan"] {
+		t.Errorf("access types = %v, want Sort and Seq Scan", res.AccessTypes)
+	}
+}
+
+func TestParsePostgresExplainDetectsMaterialize(t *testing.T) {
+	payload := []byte(`[{"Plan":{"Node Type":"Hash Join","Total Cost":80.5,"Plan Rows":10,
+		"Plans":[{"Node Type":"Materialize","Total Cost":40.0,"Plan Rows":10}]}}]`)
+	res, err := postgresDialect{}.ParseExplain(payload)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !res.UsingTempTable {
+		t.Error("expected Materialize to be reported as a temporary buffer")
+	}
+	if res.FullScan {
+		t.Error("did not expect a full scan")
+	}
+}
+
+func TestInterpolatePostgres(t *testing.T) {
+	sql := `SELECT x FROM t WHERE a = $1 AND b = $2`
+	got := postgresDialect{}.Interpolate(sql, []any{1, "o'clock"})
+	want := `SELECT x FROM t WHERE a = 1 AND b = 'o''clock'`
+	if got != want {
+		t.Errorf("interpolate:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestInterpolatePostgresSkipsQuotedPlaceholders(t *testing.T) {
+	sql := `SELECT "$1weird" FROM t WHERE a = $1 AND b = '$2'`
+	got := postgresDialect{}.Interpolate(sql, []any{5})
+	if !strings.Contains(got, `"$1weird"`) {
+		t.Errorf("quoted identifier altered: %s", got)
+	}
+	if !strings.Contains(got, `'$2'`) {
+		t.Errorf("string literal altered: %s", got)
+	}
+	if !strings.Contains(got, "a = 5") {
+		t.Errorf("placeholder not substituted: %s", got)
+	}
+}
+
+// PostgreSQL 的 cost 单位与 MySQL 不可比，两组阈值必须分别存在。
+func TestDialectCostLimitsAreEngineSpecific(t *testing.T) {
+	mysql := mysqlDialect{}.CostLimits()
+	postgres := postgresDialect{}.CostLimits()
+	if mysql.HardCost == postgres.HardCost || mysql.SoftCost == postgres.SoftCost {
+		t.Fatalf("cost thresholds must differ per engine: mysql=%+v postgres=%+v", mysql, postgres)
+	}
+	if mysql.HardRows != postgres.HardRows {
+		t.Errorf("row thresholds must stay comparable: mysql=%v postgres=%v", mysql.HardRows, postgres.HardRows)
 	}
 }

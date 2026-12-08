@@ -44,7 +44,7 @@ func queryExecuteParameters() map[string]any {
 }
 
 func TestResolveQueryPlan(t *testing.T) {
-	r := &DatabaseRunner{protocol: "mysql", allowAll: true}
+	r := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true}
 	qp, err := r.resolveQueryPlan(queryExecuteParameters())
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -67,7 +67,7 @@ func TestResolveQueryPlan(t *testing.T) {
 }
 
 func TestPreviewFingerprintIncludesBindings(t *testing.T) {
-	runner := &DatabaseRunner{protocol: "mysql", allowAll: true}
+	runner := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true}
 	first := queryExecuteParameters()
 	firstAST := first["ast"].(map[string]any)
 	firstAST["bindings"] = map[string]any{"region": "CN"}
@@ -91,14 +91,14 @@ func TestPreviewFingerprintIncludesBindings(t *testing.T) {
 }
 
 func TestResolveQueryPlanRejectsOutOfScope(t *testing.T) {
-	r := &DatabaseRunner{protocol: "mysql", allowedSchemas: map[string]struct{}{"other": {}}}
+	r := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowedSchemas: map[string]struct{}{"other": {}}}
 	if _, err := r.resolveQueryPlan(queryExecuteParameters()); err == nil {
 		t.Fatal("expected out-of-scope source to be rejected")
 	}
 }
 
 func TestResolveQueryPlanRejectsInvalidResourceID(t *testing.T) {
-	r := &DatabaseRunner{protocol: "mysql", allowAll: true}
+	r := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true}
 	params := queryExecuteParameters()
 	ast := params["ast"].(map[string]any)
 	ast["sources"] = []any{map[string]any{"alias": "o", "resourceId": "not-a-table-id"}}
@@ -119,7 +119,7 @@ func TestNormalizeLegacyQueryParametersUsesSignedTableTarget(t *testing.T) {
 		}},
 	}
 	normalized := normalizeLegacyQueryParameters(task)
-	runner := &DatabaseRunner{protocol: "mysql", allowAll: true}
+	runner := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true}
 	plan, err := runner.resolveQueryPlan(normalized)
 	if err != nil {
 		t.Fatalf("legacy UI query did not normalize: %v", err)
@@ -153,7 +153,7 @@ func TestLegacyUIQueryPreviewRunsExplain(t *testing.T) {
 	mock.ExpectPing()
 	mock.ExpectQuery(regexp.QuoteMeta("EXPLAIN FORMAT=JSON SELECT `t`.`user_agent` AS `user_agent` FROM `app`.`user_token` AS `t` LIMIT 50")).
 		WillReturnRows(sqlmock.NewRows([]string{"EXPLAIN"}).AddRow(`{"query_block":{"cost_info":{"query_cost":"12.5"},"table":{"access_type":"ref","rows_examined_per_scan":5}}}`))
-	runner := &DatabaseRunner{protocol: "mysql", allowAll: true, db: db}
+	runner := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true, db: db}
 	task := domain.TaskEnvelope{
 		Resource: domain.TaskResource{Type: "database_table", ExternalID: "table/app/user_token"},
 		Parameters: map[string]any{"ast": map[string]any{
@@ -183,7 +183,7 @@ func TestQueryExecuteRequiresApprovalGrantForCostVerdict(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	runner := &DatabaseRunner{protocol: "mysql", allowAll: true, db: db}
+	runner := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true, db: db}
 	task := simpleQueryExecuteTask(t, "")
 	mock.ExpectPing()
 	mock.ExpectQuery(regexp.QuoteMeta("EXPLAIN FORMAT=JSON SELECT `t`.`user_agent` AS `user_agent` FROM `app`.`user_token` AS `t` LIMIT 50")).
@@ -207,7 +207,7 @@ func TestQueryExecuteAcceptsApprovalBackedGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	runner := &DatabaseRunner{protocol: "mysql", allowAll: true, db: db}
+	runner := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true, db: db}
 	task := simpleQueryExecuteTask(t, "request-approved")
 	mock.ExpectPing()
 	mock.ExpectQuery(regexp.QuoteMeta("EXPLAIN FORMAT=JSON SELECT `t`.`user_agent` AS `user_agent` FROM `app`.`user_token` AS `t` LIMIT 50")).
@@ -240,7 +240,7 @@ func simpleQueryExecuteTask(t *testing.T, requestID string) domain.TaskEnvelope 
 		"bindings": map[string]any{},
 		"limit":    50,
 	}}
-	runner := &DatabaseRunner{protocol: "mysql", allowAll: true}
+	runner := &DatabaseRunner{protocol: "mysql", dialect: mysqlDialect{}, allowAll: true}
 	plan, err := runner.resolveQueryPlan(parameters)
 	if err != nil {
 		t.Fatal(err)

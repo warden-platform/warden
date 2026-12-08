@@ -2,186 +2,125 @@ package connector
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
-	"sort"
 	"strings"
 
 	"gitee.com/warden-platform/warden/server/internal/domain"
 )
 
-const defaultTableEngine = "InnoDB"
-
-// compileTable validates a create-table request and returns the parameterized
-// DDL plus its structural fingerprint. It performs no writes.
-func (r *DatabaseRunner) compileTable(spec TableCreateSpec) (string, string, error) {
-	if !validMySQLName(spec.Name) {
-		return "", "", fmt.Errorf("table name %q is not a valid MySQL identifier", spec.Name)
+// compileTableSpec validates a create-table request and returns the DDL
+// statement sequence plus its structural fingerprint. It performs no writes.
+//
+// The fingerprint is returned as a structure rather than a hash so the execute
+// path can re-render it with server-resolved table options before comparing it
+// against the live definition.
+func (r *DatabaseRunner) compileTableSpec(schema string, spec TableCreateSpec) ([]string, tableFingerprint, error) {
+	d := r.dialect
+	if !d.SupportsDDL() {
+		return nil, tableFingerprint{}, unsupportedProtocolActionError(d, "database.table.create")
+	}
+	if !d.ValidIdentifier(spec.Name) {
+		return nil, tableFingerprint{}, fmt.Errorf("table name %q is not a valid %s identifier", spec.Name, d.DisplayName())
 	}
 	if len(spec.Columns) < 1 {
-		return "", "", fmt.Errorf("at least one column is required")
+		return nil, tableFingerprint{}, fmt.Errorf("at least one column is required")
 	}
-	columnNames := make(map[string]bool, len(spec.Columns))
-	fingerprint := tableFingerprint{engine: defaultTableEngine, charset: defaultSchemaCharset}
-	if spec.Engine != "" {
-		if strings.ToLower(spec.Engine) != "innodb" {
-			return "", "", fmt.Errorf("only InnoDB is supported")
+	if !d.SupportsTableOptions() {
+		if spec.Engine != "" || spec.CharacterSet != "" || spec.Collation != "" {
+			return nil, tableFingerprint{}, fmt.Errorf("%s tables do not accept engine, characterSet or collation", d.DisplayName())
 		}
-		fingerprint.engine = spec.Engine
+	} else {
+		if err := d.ValidateTableOptions(spec); err != nil {
+			return nil, tableFingerprint{}, err
+		}
+		charset := spec.CharacterSet
+		if charset == "" {
+			charset = d.DefaultSchemaCharset()
+		}
+		if err := r.checkCharsetCollation(strings.ToLower(charset), spec.Collation); err != nil {
+			return nil, tableFingerprint{}, err
+		}
 	}
-	if spec.CharacterSet != "" {
-		fingerprint.charset = strings.ToLower(spec.CharacterSet)
-	}
-	if err := r.checkCharsetCollation(fingerprint.charset, spec.Collation); err != nil {
-		return "", "", err
-	}
-	fingerprint.collation = strings.ToLower(spec.Collation)
 
-	var b strings.Builder
-	b.WriteString("CREATE TABLE ")
-	b.WriteString(quoteMySQLIdentifier(spec.Name))
-	b.WriteString(" (\n")
-	lines := make([]string, 0, len(spec.Columns)+1+len(spec.UniqueConstraints)+len(spec.Indexes))
+	columnNames := make(map[string]bool, len(spec.Columns))
+	fingerprint := tableFingerprint{options: d.TableOptionsFingerprint(spec)}
 	for _, column := range spec.Columns {
-		if !validMySQLName(column.Name) {
-			return "", "", fmt.Errorf("column name %q is not a valid MySQL identifier", column.Name)
+		if !d.ValidIdentifier(column.Name) {
+			return nil, tableFingerprint{}, fmt.Errorf("column name %q is not a valid %s identifier", column.Name, d.DisplayName())
 		}
 		if columnNames[column.Name] {
-			return "", "", fmt.Errorf("duplicate column %q", column.Name)
+			return nil, tableFingerprint{}, fmt.Errorf("duplicate column %q", column.Name)
 		}
 		columnNames[column.Name] = true
-		if err := validateColumnType(column.Type); err != nil {
-			return "", "", fmt.Errorf("column %q: %w", column.Name, err)
+		renderedType, err := d.RenderColumnType(column.Type)
+		if err != nil {
+			return nil, tableFingerprint{}, fmt.Errorf("column %q: %w", column.Name, err)
 		}
 		if column.AutoIncrement && column.Nullable {
-			return "", "", fmt.Errorf("auto-increment column %q must not be nullable", column.Name)
+			return nil, tableFingerprint{}, fmt.Errorf("auto-increment column %q must not be nullable", column.Name)
 		}
 		if column.Default != nil && column.AutoIncrement {
-			return "", "", fmt.Errorf("auto-increment column %q must not have a default", column.Name)
+			return nil, tableFingerprint{}, fmt.Errorf("auto-increment column %q must not have a default", column.Name)
 		}
 		if column.Default != nil {
-			if _, err := renderColumnDefault(column.Default); err != nil {
-				return "", "", fmt.Errorf("column %q: %w", column.Name, err)
+			if _, err := d.RenderColumnDefault(column.Default); err != nil {
+				return nil, tableFingerprint{}, fmt.Errorf("column %q: %w", column.Name, err)
 			}
 		}
-		line := "  " + quoteMySQLIdentifier(column.Name) + " " + renderColumnType(column.Type)
-		if column.Nullable {
-			line += " NULL"
-		} else {
-			line += " NOT NULL"
-		}
-		if column.Default != nil {
-			def, _ := renderColumnDefault(column.Default)
-			line += " DEFAULT " + def
-		}
-		if column.AutoIncrement {
-			line += " AUTO_INCREMENT"
-		}
-		lines = append(lines, line)
 		fingerprint.columns = append(fingerprint.columns, columnSig{
-			name: column.Name, typ: renderColumnType(column.Type),
-			nullable: column.Nullable, autoIncrement: column.AutoIncrement,
+			name:          column.Name,
+			typ:           d.NormalizeLiveColumnType(renderedType),
+			nullable:      column.Nullable,
+			autoIncrement: column.AutoIncrement,
 		})
 	}
 	if len(spec.PrimaryKey) > 0 {
 		if err := requireKnownColumns(spec.PrimaryKey, columnNames); err != nil {
-			return "", "", fmt.Errorf("primaryKey: %w", err)
+			return nil, tableFingerprint{}, fmt.Errorf("primaryKey: %w", err)
 		}
-		lines = append(lines, "  PRIMARY KEY ("+quoteColumnList(spec.PrimaryKey)+")")
+		fingerprint.primaryKey = append(fingerprint.primaryKey, spec.PrimaryKey...)
 	}
 	for _, unique := range spec.UniqueConstraints {
-		if !validMySQLName(unique.Name) {
-			return "", "", fmt.Errorf("unique constraint name %q is not a valid identifier", unique.Name)
+		if !d.ValidIdentifier(unique.Name) {
+			return nil, tableFingerprint{}, fmt.Errorf("unique constraint name %q is not a valid identifier", unique.Name)
 		}
 		if err := requireKnownColumns(unique.Columns, columnNames); err != nil {
-			return "", "", fmt.Errorf("unique constraint %q: %w", unique.Name, err)
+			return nil, tableFingerprint{}, fmt.Errorf("unique constraint %q: %w", unique.Name, err)
 		}
-		lines = append(lines, "  UNIQUE KEY "+quoteMySQLIdentifier(unique.Name)+" ("+quoteColumnList(unique.Columns)+")")
 		fingerprint.indexes = append(fingerprint.indexes, indexSig{name: unique.Name, unique: true, columns: unique.Columns})
 	}
 	for _, index := range spec.Indexes {
-		if !validMySQLName(index.Name) {
-			return "", "", fmt.Errorf("index name %q is not a valid identifier", index.Name)
+		if !d.ValidIdentifier(index.Name) {
+			return nil, tableFingerprint{}, fmt.Errorf("index name %q is not a valid identifier", index.Name)
 		}
 		cols := make([]string, 0, len(index.Columns))
-		dirs := make([]string, 0, len(index.Columns))
 		for _, ic := range index.Columns {
 			if !columnNames[ic.Name] {
-				return "", "", fmt.Errorf("index %q references unknown column %q", index.Name, ic.Name)
+				return nil, tableFingerprint{}, fmt.Errorf("index %q references unknown column %q", index.Name, ic.Name)
 			}
-			dir := strings.ToUpper(ic.Direction)
-			if dir == "" {
-				dir = "ASC"
-			}
-			if dir != "ASC" && dir != "DESC" {
-				return "", "", fmt.Errorf("index %q column %q has invalid direction", index.Name, ic.Name)
+			if direction := indexDirection(ic.Direction); direction != "ASC" && direction != "DESC" {
+				return nil, tableFingerprint{}, fmt.Errorf("index %q column %q has invalid direction", index.Name, ic.Name)
 			}
 			cols = append(cols, ic.Name)
-			dirs = append(dirs, dir)
 		}
-		lines = append(lines, "  KEY "+quoteMySQLIdentifier(index.Name)+" ("+quoteColumnListWithDirs(cols, dirs)+")")
 		fingerprint.indexes = append(fingerprint.indexes, indexSig{name: index.Name, columns: cols})
 	}
-	b.WriteString(strings.Join(lines, ",\n"))
-	b.WriteString("\n) ENGINE=InnoDB DEFAULT CHARSET=" + fingerprint.charset)
-	if spec.Collation != "" {
-		b.WriteString(" COLLATE=" + spec.Collation)
+
+	statements, err := d.CompileTableDDL(schema, spec)
+	if err != nil {
+		return nil, tableFingerprint{}, err
 	}
-	return b.String(), fingerprintString(fingerprint.canonical()), nil
+	return statements, fingerprint, nil
 }
 
-func renderColumnDefault(def *ColumnDefault) (string, error) {
-	switch def.Kind {
-	case "CURRENT_TIMESTAMP":
-		return "CURRENT_TIMESTAMP", nil
-	case "LITERAL":
-		if !queryScalar(def.Value) {
-			return "", fmt.Errorf("literal default must be a string, number or boolean")
-		}
-		switch value := def.Value.(type) {
-		case string:
-			return "'" + escapeMySQLString(value) + "'", nil
-		case bool:
-			if value {
-				return "TRUE", nil
-			}
-			return "FALSE", nil
-		default:
-			return renderMySQLLiteral(def.Value), nil
-		}
-	default:
-		return "", fmt.Errorf("unsupported default kind %q", def.Kind)
+// compileTable 校验建表请求并返回 DDL 语句序列与结构指纹哈希。
+func (r *DatabaseRunner) compileTable(schema string, spec TableCreateSpec) ([]string, string, error) {
+	statements, fingerprint, err := r.compileTableSpec(schema, spec)
+	if err != nil {
+		return nil, "", err
 	}
-}
-
-func requireKnownColumns(columns []string, known map[string]bool) error {
-	if len(columns) < 1 {
-		return fmt.Errorf("must reference at least one column")
-	}
-	for _, column := range columns {
-		if !known[column] {
-			return fmt.Errorf("references unknown column %q", column)
-		}
-	}
-	return nil
-}
-
-func quoteColumnList(columns []string) string {
-	quoted := make([]string, 0, len(columns))
-	for _, column := range columns {
-		quoted = append(quoted, quoteMySQLIdentifier(column))
-	}
-	return strings.Join(quoted, ",")
-}
-
-func quoteColumnListWithDirs(columns, dirs []string) string {
-	quoted := make([]string, 0, len(columns))
-	for i := range columns {
-		quoted = append(quoted, quoteMySQLIdentifier(columns[i])+" "+dirs[i])
-	}
-	return strings.Join(quoted, ",")
+	return statements, fingerprintString(fingerprint.canonical()), nil
 }
 
 // tablePreview is the dry-run for create-table.
@@ -195,7 +134,7 @@ func (r *DatabaseRunner) tablePreview(ctx context.Context, task domain.TaskEnvel
 	if err := decodeDDLSpec(task.Parameters, &spec); err != nil {
 		return nil, lease, err
 	}
-	ddl, fingerprint, err := r.compileTable(spec)
+	statements, fingerprint, err := r.compileTable(schema, spec)
 	if err != nil {
 		return nil, lease, err
 	}
@@ -206,7 +145,7 @@ func (r *DatabaseRunner) tablePreview(ctx context.Context, task domain.TaskEnvel
 	return map[string]any{
 		"schema":      schema,
 		"name":        spec.Name,
-		"ddl":         ddl,
+		"ddl":         joinDDLStatements(statements),
 		"exists":      exists,
 		"previewHash": fingerprint,
 	}, lease, nil
@@ -226,10 +165,11 @@ func (r *DatabaseRunner) createTable(ctx context.Context, task domain.TaskEnvelo
 	if err := requirePreviewHash(task.Parameters, "previewHash"); err != nil {
 		return nil, lease, err
 	}
-	ddl, fingerprint, err := r.compileTable(spec)
+	statements, target, err := r.compileTableSpec(schema, spec)
 	if err != nil {
 		return nil, lease, err
 	}
+	fingerprint := fingerprintString(target.canonical())
 	if task.Parameters["previewHash"] != fingerprint {
 		return nil, lease, fmt.Errorf("PREVIEW_CONFLICT: table spec changed after preview")
 	}
@@ -243,20 +183,34 @@ func (r *DatabaseRunner) createTable(ctx context.Context, task domain.TaskEnvelo
 			return nil, lease, err
 		}
 		if live == fingerprint {
-			return map[string]any{"schema": schema, "name": spec.Name, "idempotentReplay": true, "ddl": ddl}, lease, nil
+			return map[string]any{"schema": schema, "name": spec.Name, "idempotentReplay": true,
+				"ddl": joinDDLStatements(statements)}, lease, nil
+		}
+		// 未显式指定的表级选项（engine/字符集/排序规则）由服务器默认值决定，
+		// 预览阶段不查询服务器就无法预知。用线上值补齐后再比一次，否则
+		// 「未指定 collation」的请求在重放时必然被误判为定义冲突。
+		resolved := target
+		options, err := r.dialect.ResolveTableOptionsFingerprint(ctx,
+			r.poolFor("database.table.create"), spec, schema, spec.Name)
+		if err != nil {
+			return nil, lease, err
+		}
+		resolved.options = options
+		if fingerprintString(resolved.canonical()) == live {
+			return map[string]any{"schema": schema, "name": spec.Name, "idempotentReplay": true,
+				"ddl": joinDDLStatements(statements)}, lease, nil
 		}
 		return nil, lease, fmt.Errorf("TABLE_DEFINITION_CONFLICT: table %s.%s exists with a different definition", schema, spec.Name)
 	}
-	if _, err := r.poolFor("database.table.create").ExecContext(ctx, ddl); err != nil {
+	if err := r.execDDL(ctx, "database.table.create", statements); err != nil {
 		return nil, lease, err
 	}
-	return map[string]any{"schema": schema, "name": spec.Name, "ddl": ddl, "created": true}, lease, nil
+	return map[string]any{"schema": schema, "name": spec.Name, "ddl": joinDDLStatements(statements), "created": true}, lease, nil
 }
 
 func (r *DatabaseRunner) tableExists(ctx context.Context, schema, table string) (bool, error) {
-	query := `SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?`
 	var one int
-	err := r.poolFor("database.table.create").QueryRowContext(ctx, query, schema, table).Scan(&one)
+	err := r.poolFor("database.table.create").QueryRowContext(ctx, r.dialect.TableExistsSQL(), schema, table).Scan(&one)
 	if err != nil {
 		if isNoRows(err) {
 			return false, nil
@@ -271,9 +225,8 @@ func (r *DatabaseRunner) tableExists(ctx context.Context, schema, table string) 
 // intentionally excluded for the first release (normalizing server-side default
 // rendering is fragile); a default-only drift therefore still replays idempotently.
 func (r *DatabaseRunner) liveTableFingerprint(ctx context.Context, schema, table string) (string, error) {
-	query := `SELECT column_name, column_type, is_nullable, COALESCE(extra,'')
-		FROM information_schema.columns WHERE table_schema=? AND table_name=? ORDER BY ordinal_position`
-	rows, err := r.poolFor("database.table.create").QueryContext(ctx, query, schema, table)
+	db := r.poolFor("database.table.create")
+	rows, err := db.QueryContext(ctx, r.dialect.LiveColumnsSQL(), schema, table)
 	if err != nil {
 		return "", err
 	}
@@ -285,7 +238,8 @@ func (r *DatabaseRunner) liveTableFingerprint(ctx context.Context, schema, table
 			return "", err
 		}
 		fingerprint.columns = append(fingerprint.columns, columnSig{
-			name: name, typ: columnType,
+			name:          name,
+			typ:           r.dialect.NormalizeLiveColumnType(columnType),
 			nullable:      nullable == "YES",
 			autoIncrement: strings.Contains(strings.ToLower(extra), "auto_increment"),
 		})
@@ -293,120 +247,47 @@ func (r *DatabaseRunner) liveTableFingerprint(ctx context.Context, schema, table
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	indexes, err := r.describeTableIndexes(ctx, schema, table)
-	if err != nil {
-		return "", err
-	}
-	for _, index := range indexes {
-		name, _ := index["name"].(string)
-		unique, _ := index["unique"].(bool)
-		cols := make([]string, 0)
-		for _, column := range stringSlice(index["columns"]) {
-			cols = append(cols, column)
+	if r.dialect.SupportsTableDetail() {
+		indexes, err := r.dialect.DescribeTableIndexes(ctx, db, schema, table)
+		if err != nil {
+			return "", err
 		}
-		fingerprint.indexes = append(fingerprint.indexes, indexSig{name: name, unique: unique, columns: cols})
+		for _, index := range indexes {
+			name, _ := index["name"].(string)
+			unique, _ := index["unique"].(bool)
+			primary, _ := index["primary"].(bool)
+			columns := stringSlice(index["columns"])
+			if primary {
+				fingerprint.primaryKey = append(fingerprint.primaryKey, columns...)
+				continue
+			}
+			fingerprint.indexes = append(fingerprint.indexes, indexSig{name: name, unique: unique, columns: columns})
+		}
 	}
-	info, err := r.describeTableInfo(ctx, schema, table)
+	options, err := r.dialect.LiveTableOptions(ctx, db, schema, table)
 	if err != nil {
 		return "", err
 	}
-	fingerprint.engine, _ = info["engine"].(string)
-	fingerprint.collation, _ = info["collation"].(string)
-	fingerprint.charset, _ = info["charset"].(string)
+	fingerprint.options = options
 	return fingerprintString(fingerprint.canonical()), nil
 }
 
-type tableFingerprint struct {
-	columns   []columnSig
-	indexes   []indexSig
-	engine    string
-	charset   string
-	collation string
-}
-
-type columnSig struct {
-	name          string
-	typ           string
-	nullable      bool
-	autoIncrement bool
-}
-
-type indexSig struct {
-	name    string
-	unique  bool
-	columns []string
-}
-
-func (f tableFingerprint) canonical() string {
-	var b strings.Builder
-	for _, column := range f.columns {
-		b.WriteString("c:")
-		b.WriteString(column.name)
-		b.WriteString("=")
-		b.WriteString(normalizeColumnType(column.typ))
-		b.WriteString(":")
-		b.WriteString(boolToken(column.nullable))
-		b.WriteString(":")
-		b.WriteString(boolToken(column.autoIncrement))
-		b.WriteString("\n")
-	}
-	sort.Slice(f.indexes, func(i, j int) bool { return f.indexes[i].name < f.indexes[j].name })
-	for _, index := range f.indexes {
-		b.WriteString("i:")
-		b.WriteString(index.name)
-		b.WriteString("=")
-		b.WriteString(boolToken(index.unique))
-		b.WriteString(":")
-		b.WriteString(strings.Join(index.columns, ","))
-		b.WriteString("\n")
-	}
-	b.WriteString("e:")
-	b.WriteString(strings.ToLower(f.engine))
-	b.WriteString("\ncs:")
-	b.WriteString(strings.ToLower(f.charset))
-	b.WriteString("\nco:")
-	b.WriteString(strings.ToLower(f.collation))
-	b.WriteString("\n")
-	return b.String()
-}
-
-func boolToken(value bool) string {
-	if value {
-		return "1"
-	}
-	return "0"
-}
-
-func stringSlice(value any) []string {
-	switch items := value.(type) {
-	case []string:
-		return items
-	case []any:
-		result := make([]string, 0, len(items))
-		for _, item := range items {
-			if text, ok := item.(string); ok {
-				result = append(result, text)
-			}
+// execDDL runs a DDL statement sequence on the action's purpose-bound pool.
+// PostgreSQL 的二级索引是独立语句，因此必须逐条执行。
+func (r *DatabaseRunner) execDDL(ctx context.Context, action string, statements []string) error {
+	db := r.poolFor(action)
+	for _, statement := range statements {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return err
 		}
-		return result
-	default:
-		return nil
 	}
+	return nil
+}
+
+func joinDDLStatements(statements []string) string {
+	return strings.Join(statements, ";\n")
 }
 
 func isNoRows(err error) bool {
 	return err == sql.ErrNoRows
-}
-
-func fingerprintString(canonical string) string {
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:])
-}
-
-func requirePreviewHash(parameters map[string]any, key string) error {
-	_, err := requiredString(parameters, key)
-	if err != nil {
-		return fmt.Errorf("a preview is required before this change")
-	}
-	return nil
 }

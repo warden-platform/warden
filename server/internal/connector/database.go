@@ -5,14 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/url"
 	"path"
 	"strings"
 	"time"
-
-	mysql "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"gitee.com/warden-platform/warden/server/internal/domain"
 )
@@ -61,8 +57,11 @@ type DatabaseConfig struct {
 	AllowedCollations        []string
 }
 
+// DatabaseRunner 是协议无关的执行器：它只负责范围校验、动作分发、结果收敛，
+// 所有与引擎相关的行为都委托给 DatabaseDialect。
 type DatabaseRunner struct {
 	protocol       string
+	dialect        DatabaseDialect
 	host           string
 	database       string
 	integrationID  string
@@ -85,11 +84,19 @@ type databaseTable struct {
 
 func NewDatabaseRunner(config DatabaseConfig) (*DatabaseRunner, error) {
 	protocol := strings.ToLower(strings.TrimSpace(config.Protocol))
+	dialect, ok := LookupDatabaseDialect(protocol)
+	if !ok {
+		return nil, fmt.Errorf("unsupported database protocol %q (supported: %s)",
+			protocol, strings.Join(DatabaseProtocols(), ", "))
+	}
 	endpoint, err := url.Parse(strings.TrimSpace(config.Endpoint))
 	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.Fragment != "" {
 		return nil, fmt.Errorf("database endpoint must be an absolute URL without credentials or fragment")
 	}
 	if err := rejectMetadataEndpoint(endpoint); err != nil {
+		return nil, err
+	}
+	if err := dialect.ValidateEndpoint(endpoint); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(config.Username) == "" {
@@ -103,43 +110,9 @@ func NewDatabaseRunner(config DatabaseConfig) (*DatabaseRunner, error) {
 		database = ""
 	}
 
-	var driverName, dsn string
-	switch protocol {
-	case "postgresql":
-		if endpoint.Scheme != "postgresql" && endpoint.Scheme != "postgres" {
-			return nil, fmt.Errorf("PostgreSQL endpoint must use postgresql://")
-		}
-		if database == "" {
-			database = "postgres"
-			endpoint.Path = "/postgres"
-		}
-		endpoint.Scheme = "postgresql"
-		endpoint.User = url.UserPassword(config.Username, config.Password)
-		query := endpoint.Query()
-		if query.Get("connect_timeout") == "" {
-			query.Set("connect_timeout", "10")
-		}
-		endpoint.RawQuery = query.Encode()
-		driverName, dsn = "pgx", endpoint.String()
-	case "mysql":
-		if endpoint.Scheme != "mysql" {
-			return nil, fmt.Errorf("MySQL endpoint must use mysql://")
-		}
-		if endpoint.RawQuery != "" {
-			for key := range endpoint.Query() {
-				if key != "tls" {
-					return nil, fmt.Errorf("unsupported MySQL endpoint query parameter %q", key)
-				}
-			}
-		}
-		driverName, dsn = "mysql", mysqlDSN(endpoint, database, config.Username, config.Password)
-	default:
-		return nil, fmt.Errorf("unsupported database protocol %q", protocol)
-	}
-
 	db := config.DB
 	if db == nil {
-		db, err = sql.Open(driverName, dsn)
+		db, err = dialect.Open(endpoint, database, config.Username, config.Password)
 		if err != nil {
 			return nil, err
 		}
@@ -157,27 +130,26 @@ func NewDatabaseRunner(config DatabaseConfig) (*DatabaseRunner, error) {
 		}
 		allowed[schema] = struct{}{}
 	}
-	// Build purpose-bound pools for MySQL. sql.Open is lazy (no connection is
-	// established until first use), so configured-but-unused profiles cost
-	// nothing. Profile pools are MySQL-only for the first release.
+	// Purpose-bound pools are built for every protocol: a configured query/ddl
+	// profile must never silently fall back to the primary account. sql.Open is
+	// lazy (no connection is established until first use), so configured-but-
+	// unused profiles cost nothing.
 	profileDBs := make(map[string]*sql.DB, len(config.CredentialProfiles))
-	if protocol == "mysql" {
-		for name, profile := range config.CredentialProfiles {
-			username := profile.Username
-			if username == "" {
-				username = config.Username
-			}
-			profileDB, err := sql.Open("mysql", mysqlDSN(endpoint, database, username, profile.Password))
-			if err != nil {
-				db.Close()
-				return nil, err
-			}
-			profileDB.SetMaxOpenConns(4)
-			profileDB.SetMaxIdleConns(1)
-			profileDB.SetConnMaxIdleTime(time.Minute)
-			profileDB.SetConnMaxLifetime(10 * time.Minute)
-			profileDBs[name] = profileDB
+	for name, profile := range config.CredentialProfiles {
+		username := profile.Username
+		if username == "" {
+			username = config.Username
 		}
+		profileDB, err := dialect.Open(endpoint, database, username, profile.Password)
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		profileDB.SetMaxOpenConns(4)
+		profileDB.SetMaxIdleConns(1)
+		profileDB.SetConnMaxIdleTime(time.Minute)
+		profileDB.SetConnMaxLifetime(10 * time.Minute)
+		profileDBs[name] = profileDB
 	}
 	charsets := make(map[string]struct{}, len(config.AllowedCharsets))
 	for _, charset := range config.AllowedCharsets {
@@ -187,7 +159,7 @@ func NewDatabaseRunner(config DatabaseConfig) (*DatabaseRunner, error) {
 	for _, collation := range config.AllowedCollations {
 		collations[strings.ToLower(strings.TrimSpace(collation))] = struct{}{}
 	}
-	return &DatabaseRunner{protocol: protocol, host: endpoint.Host, database: database,
+	return &DatabaseRunner{protocol: protocol, dialect: dialect, host: endpoint.Host, database: database,
 		integrationID: config.IntegrationID, allowedSchemas: allowed, allowAll: config.AllowAll, db: db, profileDBs: profileDBs,
 		allowCreateSchemas: config.AllowCreateSchemas, createSchemaNamePrefixes: config.CreateSchemaNamePrefixes,
 		allowedCharsets: charsets, allowedCollations: collations}, nil
@@ -220,29 +192,6 @@ func (r *DatabaseRunner) poolFor(action string) *sql.DB {
 		}
 	}
 	return r.db
-}
-
-// mysqlDSN builds a MySQL DSN from a parsed endpoint and an explicit account.
-// The endpoint must already have been validated as a mysql:// URL.
-func mysqlDSN(endpoint *url.URL, database, username, password string) string {
-	address := endpoint.Host
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		address = net.JoinHostPort(endpoint.Hostname(), "3306")
-	}
-	cfg := mysql.NewConfig()
-	cfg.User = username
-	cfg.Passwd = password
-	cfg.Net = "tcp"
-	cfg.Addr = address
-	cfg.DBName = database
-	cfg.ParseTime = true
-	cfg.Timeout = 10 * time.Second
-	cfg.ReadTimeout = 30 * time.Second
-	cfg.WriteTimeout = 30 * time.Second
-	if endpoint.Query().Get("tls") == "true" {
-		cfg.TLSConfig = "true"
-	}
-	return cfg.FormatDSN()
 }
 
 func (r *DatabaseRunner) ListResources(ctx context.Context) []DiscoveredResource {
@@ -309,6 +258,12 @@ func (r *DatabaseRunner) discover(ctx context.Context) ([]DiscoveredResource, bo
 
 func (r *DatabaseRunner) Execute(ctx context.Context, task domain.TaskEnvelope) (map[string]any, Lease, error) {
 	lease := r.lease(task.Grant.ExpiresAt)
+	// Fail closed before touching the network: a dialect that does not
+	// implement an action must produce a clear protocol error, never the
+	// engine's own syntax error.
+	if !r.dialect.Supports(task.Action.Name) {
+		return nil, lease, unsupportedProtocolActionError(r.dialect, task.Action.Name)
+	}
 	if err := r.ping(ctx); err != nil {
 		return nil, lease, err
 	}
@@ -466,14 +421,14 @@ func (r *DatabaseRunner) queryTableRows(ctx context.Context, schema, table strin
 
 	quotedColumns := make([]string, 0, len(columns))
 	for _, column := range columns {
-		quotedColumns = append(quotedColumns, r.quoteDatabaseIdentifier(column))
+		quotedColumns = append(quotedColumns, r.dialect.QuoteIdentifier(column))
 	}
 	query := "SELECT " + strings.Join(quotedColumns, ",") + " FROM " +
-		r.quoteDatabaseIdentifier(schema) + "." + r.quoteDatabaseIdentifier(table)
+		r.dialect.QuoteIdentifier(schema) + "." + r.dialect.QuoteIdentifier(table)
 	args := make([]any, 0, len(filters))
 	where := make([]string, 0, len(filters))
 	for _, filter := range filters {
-		column := r.quoteDatabaseIdentifier(filter.Column)
+		column := r.dialect.QuoteIdentifier(filter.Column)
 		switch filter.Operator {
 		case "is_null":
 			where = append(where, column+" IS NULL")
@@ -484,13 +439,13 @@ func (r *DatabaseRunner) queryTableRows(ctx context.Context, schema, table strin
 			placeholders := make([]string, 0, len(values))
 			for _, value := range values {
 				args = append(args, value)
-				placeholders = append(placeholders, r.databasePlaceholder(len(args)))
+				placeholders = append(placeholders, r.dialect.Placeholder(len(args)))
 			}
 			where = append(where, column+" IN ("+strings.Join(placeholders, ",")+")")
 		default:
 			sqlOperator := map[string]string{"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "like": "LIKE"}[filter.Operator]
 			args = append(args, filter.Value)
-			where = append(where, column+" "+sqlOperator+" "+r.databasePlaceholder(len(args)))
+			where = append(where, column+" "+sqlOperator+" "+r.dialect.Placeholder(len(args)))
 		}
 	}
 	if len(where) > 0 {
@@ -499,7 +454,7 @@ func (r *DatabaseRunner) queryTableRows(ctx context.Context, schema, table strin
 	if len(orders) > 0 {
 		orderBy := make([]string, 0, len(orders))
 		for _, order := range orders {
-			orderBy = append(orderBy, r.quoteDatabaseIdentifier(order.Column)+" "+order.Direction)
+			orderBy = append(orderBy, r.dialect.QuoteIdentifier(order.Column)+" "+order.Direction)
 		}
 		query += " ORDER BY " + strings.Join(orderBy, ",")
 	}
@@ -704,30 +659,16 @@ func databaseScalar(value any) bool {
 	}
 }
 
-func (r *DatabaseRunner) quoteDatabaseIdentifier(value string) string {
-	if r.protocol == "mysql" {
-		return "`" + strings.ReplaceAll(value, "`", "``") + "`"
-	}
-	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
-}
-
-func (r *DatabaseRunner) databasePlaceholder(position int) string {
-	if r.protocol == "mysql" {
-		return "?"
-	}
-	return fmt.Sprintf("$%d", position)
-}
-
 func boundedDatabaseValue(value any) (any, bool) {
 	switch typed := value.(type) {
 	case []byte:
 		if len(typed) > maxDatabaseCellBytes {
-			return strings.ToValidUTF8(string(typed[:maxDatabaseCellBytes]), "�"), true
+			return strings.ToValidUTF8(string(typed[:maxDatabaseCellBytes]), "\uFFFD"), true
 		}
-		return strings.ToValidUTF8(string(typed), "�"), false
+		return strings.ToValidUTF8(string(typed), "\uFFFD"), false
 	case string:
 		if len(typed) > maxDatabaseCellBytes {
-			return strings.ToValidUTF8(typed[:maxDatabaseCellBytes], "�"), true
+			return strings.ToValidUTF8(typed[:maxDatabaseCellBytes], "\uFFFD"), true
 		}
 		return typed, false
 	case time.Time:
@@ -744,23 +685,13 @@ func (r *DatabaseRunner) ping(ctx context.Context) error {
 }
 
 func (r *DatabaseRunner) instanceInfo(ctx context.Context) (string, string, error) {
-	query := "SELECT current_database(), version()"
-	if r.protocol == "mysql" {
-		query = "SELECT COALESCE(DATABASE(), ''), VERSION()"
-	}
 	var name, version string
-	err := r.db.QueryRowContext(ctx, query).Scan(&name, &version)
+	err := r.db.QueryRowContext(ctx, r.dialect.InstanceInfoSQL()).Scan(&name, &version)
 	return name, version, err
 }
 
 func (r *DatabaseRunner) listSchemas(ctx context.Context) ([]string, error) {
-	query := `SELECT schema_name FROM information_schema.schemata
-		WHERE schema_name NOT IN ('pg_catalog','information_schema','pg_toast') ORDER BY schema_name`
-	if r.protocol == "mysql" {
-		query = `SELECT schema_name FROM information_schema.schemata
-			WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY schema_name`
-	}
-	rows, err := r.db.QueryContext(ctx, query)
+	rows, err := r.db.QueryContext(ctx, r.dialect.ListSchemasSQL())
 	if err != nil {
 		return nil, err
 	}
@@ -779,13 +710,7 @@ func (r *DatabaseRunner) listSchemas(ctx context.Context) ([]string, error) {
 }
 
 func (r *DatabaseRunner) listTables(ctx context.Context) ([]databaseTable, error) {
-	query := `SELECT table_schema, table_name, table_type FROM information_schema.tables
-		WHERE table_schema NOT IN ('pg_catalog','information_schema','pg_toast') ORDER BY table_schema, table_name`
-	if r.protocol == "mysql" {
-		query = `SELECT table_schema, table_name, table_type FROM information_schema.tables
-			WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY table_schema, table_name`
-	}
-	rows, err := r.db.QueryContext(ctx, query)
+	rows, err := r.db.QueryContext(ctx, r.dialect.ListTablesSQL())
 	if err != nil {
 		return nil, err
 	}
@@ -804,14 +729,7 @@ func (r *DatabaseRunner) listTables(ctx context.Context) ([]databaseTable, error
 }
 
 func (r *DatabaseRunner) describeTable(ctx context.Context, schema, table string) ([]map[string]any, error) {
-	query := `SELECT column_name, data_type, is_nullable, COALESCE(column_default,''), ordinal_position
-		FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`
-	args := []any{schema, table}
-	if r.protocol == "mysql" {
-		query = `SELECT column_name, data_type, is_nullable, COALESCE(column_default,''), ordinal_position
-			FROM information_schema.columns WHERE table_schema=? AND table_name=? ORDER BY ordinal_position`
-	}
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := r.db.QueryContext(ctx, r.dialect.DescribeColumnsSQL(), schema, table)
 	if err != nil {
 		return nil, err
 	}
@@ -831,179 +749,39 @@ func (r *DatabaseRunner) describeTable(ctx context.Context, schema, table string
 
 // describeTableDetails returns the full metadata payload for the describe
 // action. Columns are always present; indexes, constraints and table-level
-// attributes (engine/collation/charset) are MySQL-only for the first release
-// (see the implementation plan D1), so PostgreSQL returns columns only.
+// attributes are added when the dialect can read them, and each key is only
+// emitted when the dialect actually reports it (PostgreSQL has no engine or
+// table-level charset).
 func (r *DatabaseRunner) describeTableDetails(ctx context.Context, schema, table string) (map[string]any, error) {
 	columns, err := r.describeTable(ctx, schema, table)
 	if err != nil {
 		return nil, err
 	}
 	detail := map[string]any{"schema": schema, "table": table, "columns": columns}
-	if r.protocol != "mysql" {
+	if !r.dialect.SupportsTableDetail() {
 		return detail, nil
 	}
-	indexes, err := r.describeTableIndexes(ctx, schema, table)
+	indexes, err := r.dialect.DescribeTableIndexes(ctx, r.db, schema, table)
 	if err != nil {
 		return nil, err
 	}
-	constraints, err := r.describeTableConstraints(ctx, schema, table)
+	constraints, err := r.dialect.DescribeTableConstraints(ctx, r.db, schema, table)
 	if err != nil {
 		return nil, err
 	}
-	info, err := r.describeTableInfo(ctx, schema, table)
+	info, err := r.dialect.DescribeTableInfo(ctx, r.db, schema, table)
 	if err != nil {
 		return nil, err
 	}
 	detail["indexes"] = indexes
 	detail["constraints"] = constraints
-	detail["engine"] = info["engine"]
-	detail["collation"] = info["collation"]
-	detail["charset"] = info["charset"]
-	detail["estimatedRows"] = info["estimatedRows"]
+	for _, key := range []string{"engine", "collation", "charset", "estimatedRows", "dataLength", "statsUpdatedAt", "statsUnavailable"} {
+		if value, ok := info[key]; ok {
+			detail[key] = value
+		}
+	}
 	detail["rowCountEstimated"] = true
-	if info["statsUpdatedAt"] != nil {
-		detail["statsUpdatedAt"] = info["statsUpdatedAt"]
-	}
 	return detail, nil
-}
-
-// describeTableIndexes reports secondary/primary indexes in column order. It
-// feeds DDL fingerprinting and the EXPLAIN cost gate.
-func (r *DatabaseRunner) describeTableIndexes(ctx context.Context, schema, table string) ([]map[string]any, error) {
-	query := `SELECT index_name, non_unique, column_name, index_type
-		FROM information_schema.statistics
-		WHERE table_schema=? AND table_name=? ORDER BY index_name, seq_in_index`
-	rows, err := r.db.QueryContext(ctx, query, schema, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	type indexAccumulator struct {
-		unique  bool
-		kind    string
-		columns []string
-	}
-	order := make([]string, 0)
-	byName := make(map[string]*indexAccumulator)
-	for rows.Next() {
-		var name, column, kind string
-		var nonUnique int
-		if err := rows.Scan(&name, &nonUnique, &column, &kind); err != nil {
-			return nil, err
-		}
-		acc, ok := byName[name]
-		if !ok {
-			acc = &indexAccumulator{unique: nonUnique == 0, kind: kind}
-			byName[name] = acc
-			order = append(order, name)
-		}
-		acc.columns = append(acc.columns, column)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	indexes := make([]map[string]any, 0, len(order))
-	for _, name := range order {
-		acc := byName[name]
-		indexes = append(indexes, map[string]any{"name": name, "unique": acc.unique,
-			"type": acc.kind, "columns": acc.columns})
-	}
-	return indexes, nil
-}
-
-// describeTableConstraints reports table constraints (PRIMARY KEY, UNIQUE,
-// FOREIGN KEY, CHECK) with their column lists and, for foreign keys, the
-// referenced table/columns. It feeds DDL fingerprinting and the validator.
-func (r *DatabaseRunner) describeTableConstraints(ctx context.Context, schema, table string) ([]map[string]any, error) {
-	query := `SELECT tc.constraint_name, tc.constraint_type, kcu.column_name,
-			kcu.referenced_table_schema, kcu.referenced_table_name, kcu.referenced_column_name
-		FROM information_schema.table_constraints tc
-		LEFT JOIN information_schema.key_column_usage kcu
-			ON kcu.constraint_schema=tc.constraint_schema AND kcu.constraint_name=tc.constraint_name
-			AND kcu.table_schema=tc.table_schema AND kcu.table_name=tc.table_name
-		WHERE tc.table_schema=? AND tc.table_name=?
-		ORDER BY tc.constraint_name, kcu.ordinal_position`
-	rows, err := r.db.QueryContext(ctx, query, schema, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	type constraintAccumulator struct {
-		kind       string
-		columns    []string
-		refSchema  string
-		refTable   string
-		refColumns []string
-	}
-	order := make([]string, 0)
-	byName := make(map[string]*constraintAccumulator)
-	for rows.Next() {
-		var name, kind string
-		var column, refSchema, refTable, refColumn sql.NullString
-		if err := rows.Scan(&name, &kind, &column, &refSchema, &refTable, &refColumn); err != nil {
-			return nil, err
-		}
-		acc, ok := byName[name]
-		if !ok {
-			acc = &constraintAccumulator{kind: kind}
-			byName[name] = acc
-			order = append(order, name)
-		}
-		if column.Valid {
-			acc.columns = append(acc.columns, column.String)
-		}
-		if refTable.Valid {
-			acc.refSchema = refSchema.String
-			acc.refTable = refTable.String
-		}
-		if refColumn.Valid {
-			acc.refColumns = append(acc.refColumns, refColumn.String)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	constraints := make([]map[string]any, 0, len(order))
-	for _, name := range order {
-		acc := byName[name]
-		constraint := map[string]any{"name": name, "type": acc.kind, "columns": acc.columns}
-		if acc.refTable != "" {
-			constraint["referencedSchema"] = acc.refSchema
-			constraint["referencedTable"] = acc.refTable
-			constraint["referencedColumns"] = acc.refColumns
-		}
-		constraints = append(constraints, constraint)
-	}
-	return constraints, nil
-}
-
-// describeTableInfo reports the storage engine, collation, (derived) character
-// set and row-count statistics for a MySQL table. TABLE_ROWS is an
-// INFORMATION_SCHEMA estimate for InnoDB, so callers must surface it as an
-// estimate rather than an exact count.
-func (r *DatabaseRunner) describeTableInfo(ctx context.Context, schema, table string) (map[string]any, error) {
-	var engine, collation string
-	var estimatedRows, dataLength uint64
-	var statsUpdatedAt sql.NullTime
-	query := `SELECT COALESCE(engine,''), COALESCE(table_collation,''),
-		COALESCE(table_rows,0), COALESCE(data_length,0),
-		COALESCE(update_time, create_time)
-		FROM information_schema.tables WHERE table_schema=? AND table_name=?`
-	if err := r.db.QueryRowContext(ctx, query, schema, table).Scan(&engine, &collation, &estimatedRows, &dataLength, &statsUpdatedAt); err != nil {
-		return nil, err
-	}
-	charset := collation
-	if idx := strings.IndexByte(collation, '_'); idx > 0 {
-		charset = collation[:idx]
-	}
-	info := map[string]any{
-		"engine": engine, "collation": collation, "charset": charset,
-		"estimatedRows": estimatedRows, "dataLength": dataLength,
-	}
-	if statsUpdatedAt.Valid {
-		info["statsUpdatedAt"] = statsUpdatedAt.Time.UTC().Format(time.RFC3339)
-	}
-	return info, nil
 }
 
 func (r *DatabaseRunner) schemaAllowed(schema string) bool {

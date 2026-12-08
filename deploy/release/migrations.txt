@@ -74,3 +74,4 @@
 112_dispatch_token_hash.sql
 113_network_connector_provisioned_audit.sql
 114_audit_events_append_only.sql
+115_resource_identity_per_integration.sql

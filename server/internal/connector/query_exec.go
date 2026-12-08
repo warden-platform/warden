@@ -77,7 +77,7 @@ func (r *DatabaseRunner) resolveQueryPlan(parameters map[string]any) (*queryPlan
 			tables[j.Source.ResourceID] = ref
 		}
 	}
-	rendered, err := RenderMySQLQuery(plan, ast.Bindings, func(resourceID string) (QueryTableRef, error) {
+	rendered, err := RenderQuery(r.dialect, plan, ast.Bindings, func(resourceID string) (QueryTableRef, error) {
 		ref, ok := tables[resourceID]
 		if !ok {
 			return QueryTableRef{}, fmt.Errorf("unresolved source %q", resourceID)
@@ -134,7 +134,7 @@ func (r *DatabaseRunner) prepareQuery(ctx context.Context, task domain.TaskEnvel
 	return &preparedQuery{
 		queryPlan:  *plan,
 		explain:    explain,
-		assessment: EvaluateQueryCost(explain, plan.plan, DefaultExplainCostLimits()),
+		assessment: EvaluateQueryCost(explain, plan.plan, r.dialect.CostLimits()),
 	}, nil
 }
 
