@@ -47,12 +47,18 @@ helm lint deploy/helm/warden-operator --set controlPlaneURL=https://warden.examp
 
 ### 代码合入 master（日常）
 
-master 是保护分支，禁止直接 push，一律走 PR：
+master 是保护分支，禁止直接 push，一律走 **GitHub PR**：
 
 1. 按主题拆 commit，建分支 `git push github <分支>`。
 2. `gh pr create --repo warden-platform/warden --base master --head <分支>` 建 PR。
 3. `server` / `web` 检查通过后可合并；PR 开启 auto-merge 时 CI 绿了会自动 Squash 合并。
 4. 合并后上游仓库的 Actions 会自动同步 Gitee 镜像（fork 不触发）；如失败或需人工处理，`make sync-gitee` 仍是兜底。
+
+注意事项：
+
+- **本地 `origin` 指向 Gitee，`github` 指向 GitHub**。推分支和建 PR 都要用 `github` 远端 / `gh`；`git push origin` 推的是镜像侧，GitHub 不会跟着动。
+- **不要在 Gitee 侧合入**。Gitee 的 `ci-gate` 已停用，且合入后 GitHub `master` 不会自动跟进 —— 反向同步没有脚本（`scripts/sync-github.sh` 已移除，GitHub `master` 受保护、要求 `server` / `web` 检查且对管理员强制，只能走 PR）。万一已经在 Gitee 合了，需要手工把该 commit 推成 GitHub 分支并另开 PR 补同步。
+- 合并方式与检查项以 GitHub 侧为准：`server` / `web` 两项 Actions 检查必过（`enforce_admins: true`，管理员同样不能绕过）。
 
 ### 发版
 

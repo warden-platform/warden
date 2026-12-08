@@ -17,6 +17,7 @@
 - **弹窗统一走 portal**：新增 `ModalLayer` 组件，`createPortal` 到 `document.body`，统一处理 Esc 关闭、初始焦点移入与 Tab 焦点环绕；修复弹窗被侧边栏遮挡、遮罩点击无效、修改密码弹窗无法按 Esc 关闭的问题。
 - **审计页支持加载更早**：`AuditPage` 由固定取前 200 条改为 offset 追加式分页，标题显示已加载条数；切换筛选条件时重置回第一页。
 - **前端路由守卫与导航声明对齐**：路由按侧边栏同一份能力表动态校验，被隐藏的菜单项无法通过直接输入 URL 访问（详情路由继承列表页门槛）。
+- **移除反向同步脚本**：删除 `scripts/sync-github.sh` 与 `make sync-github`。GitHub `master` 是受保护分支（要求 `server` / `web` 检查且对管理员强制），直推快照必然被拒；合入统一走 GitHub PR，Gitee 由 `sync-gitee.yml` 自动镜像。反向同步如确需人工处理，按 CONTRIBUTING 的说明手工推分支开 PR。
 
 ### 升级注意
 
