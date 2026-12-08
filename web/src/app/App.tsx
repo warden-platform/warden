@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from 'react'
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from '../shared/router'
-import { AppSidebar } from './AppSidebar'
+import { AppSidebar, routeCapability } from './AppSidebar'
 import { AppTopbar } from './AppTopbar'
 import { AppProvider, useApp } from './components/Toast'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -38,9 +38,20 @@ function PlatformOnly({ children }: { children: React.ReactElement }) {
   return canUser(auth.user, 'warden:admin') ? children : <Navigate to="/overview" replace />
 }
 
-function TenantAdminOnly({ children }: { children: React.ReactElement }) {
+/**
+ * Enforces the capability declared for a route in the sidebar's nav table, so
+ * a menu item hidden from an identity cannot be reached by typing its URL.
+ * Without this the shell rendered the page and the user only saw whatever the
+ * backend's 403 happened to produce.
+ *
+ * The path comes from the router rather than a prop so every route — including
+ * detail routes like /connectors/:id — is covered without repeating the path.
+ */
+function Guarded({ children }: { children: React.ReactElement }) {
   const { auth } = useApp()
-  return canUser(auth.user, 'warden:tenant:admin') ? children : <Navigate to="/overview" replace />
+  const location = useLocation()
+  const required = routeCapability(location.pathname)
+  return !required || canUser(auth.user, required) ? children : <Navigate to="/overview" replace />
 }
 
 // The super admin's home is the platform management domain, not an empty
@@ -73,9 +84,9 @@ function AppShell() {
                 <Route
                   path="/project-users"
                   element={
-                    <TenantAdminOnly>
+                    <Guarded>
                       <ProjectUsersPage />
-                    </TenantAdminOnly>
+                    </Guarded>
                   }
                 />
                 <Route
@@ -94,21 +105,105 @@ function AppShell() {
                     </PlatformOnly>
                   }
                 />
-                <Route path="/topology" element={<TopologyPage />} />
-                <Route path="/integrations" element={<IntegrationsPage />} />
-                <Route path="/integrations/new" element={<IntegrationCreatePage />} />
-                <Route path="/integrations/:id" element={<IntegrationDetailPage />} />
-                <Route path="/targets" element={<TargetsPage />} />
-                <Route path="/targets/:id" element={<ConnectorDetailPage mode="target" />} />
-                <Route path="/connectors" element={<ConnectorsPage />} />
-                <Route path="/connectors/:id" element={<ConnectorDetailPage />} />
+                <Route
+                  path="/topology"
+                  element={
+                    <Guarded>
+                      <TopologyPage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/integrations"
+                  element={
+                    <Guarded>
+                      <IntegrationsPage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/integrations/new"
+                  element={
+                    <Guarded>
+                      <IntegrationCreatePage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/integrations/:id"
+                  element={
+                    <Guarded>
+                      <IntegrationDetailPage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/targets"
+                  element={
+                    <Guarded>
+                      <TargetsPage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/targets/:id"
+                  element={
+                    <Guarded>
+                      <ConnectorDetailPage mode="target" />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/connectors"
+                  element={
+                    <Guarded>
+                      <ConnectorsPage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/connectors/:id"
+                  element={
+                    <Guarded>
+                      <ConnectorDetailPage />
+                    </Guarded>
+                  }
+                />
                 <Route path="/resources" element={<ResourcesPage />} />
                 <Route path="/executions" element={<ExecutionsPage />} />
-                <Route path="/approvals" element={<ApprovalsPage />} />
+                <Route
+                  path="/approvals"
+                  element={
+                    <Guarded>
+                      <ApprovalsPage />
+                    </Guarded>
+                  }
+                />
                 <Route path="/my-requests" element={<MyRequestsPage />} />
-                <Route path="/audit" element={<AuditPage />} />
-                <Route path="/policies" element={<PoliciesPage />} />
-                <Route path="/agents" element={<AgentsPage />} />
+                <Route
+                  path="/audit"
+                  element={
+                    <Guarded>
+                      <AuditPage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/policies"
+                  element={
+                    <Guarded>
+                      <PoliciesPage />
+                    </Guarded>
+                  }
+                />
+                <Route
+                  path="/agents"
+                  element={
+                    <Guarded>
+                      <AgentsPage />
+                    </Guarded>
+                  }
+                />
                 <Route path="*" element={<HomeRedirect />} />
               </Routes>
             </Suspense>

@@ -9,6 +9,7 @@ import type {
   CreateRegistrationAPIKeyRequest,
 } from '../../shared/api'
 import { createPrincipal, createPrincipalAPIKey, createRegistrationAPIKey } from '../../shared/api'
+import { ModalLayer } from './ModalLayer'
 
 const scopeOptions = [
   { value: 'warden:resources:read', label: '读取资源与动作', detail: '查看可执行资源和 Action Schema' },
@@ -434,7 +435,8 @@ export function OneTimeKeyDialog({
   principalName: string
   onClose: () => void
 }) {
-  useDialogEscape(onClose)
+  // Escape and initial focus come from ModalLayer; closeRef keeps the primary
+  // action focused rather than the first control in the dialog.
   const closeRef = useRef<HTMLButtonElement>(null)
   const [copied, setCopied] = useState(false)
   useEffect(() => closeRef.current?.focus(), [])
@@ -454,8 +456,7 @@ export function OneTimeKeyDialog({
     URL.revokeObjectURL(url)
   }
   return (
-    <div className="modal-layer" role="presentation">
-      <button className="modal-scrim" aria-label="关闭 API Key 窗口" onClick={onClose} />
+    <ModalLayer onClose={onClose} label="关闭 API Key 窗口">
       <section className="secret-dialog" role="dialog" aria-modal="true" aria-labelledby="one-time-key-title">
         <div className="secret-dialog-icon">
           <KeyRound size={24} />
@@ -496,6 +497,6 @@ export function OneTimeKeyDialog({
           </button>
         </div>
       </section>
-    </div>
+    </ModalLayer>
   )
 }

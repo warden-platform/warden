@@ -8,6 +8,21 @@
 ### 变更
 
 - **发布流水线补齐 Gitee 发行版**：`publish.yml` 在创建 GitHub Release 后直接推送 tag 并创建 Gitee 发行版（复用 `scripts/publish-gitee-release.sh`），不再依赖 `GITHUB_TOKEN` 创建 Release 时不会触发的 `release` 事件；Gitee 同步失败不阻塞生产部署。
+- **部署 workflow 修复模板注入**：`deploy.yml` / `publish.yml` 的版本号改为严格 `^vX.Y.Z$` 校验，并通过环境变量传给 shell，不再把 `workflow_dispatch` 输入插值进脚本正文。
+- **部署迁移改为单事务**：`scripts/deploy-compose.sh` 对每个迁移文件使用 `psql -1`，失败整体回滚（自带 `BEGIN/COMMIT` 的迁移文件保持原样执行）；`MIGRATION_MODE=auto` 读不到上一版本发布清单时**中止**而非静默回退全量重放，避免误触发 106 撤销全部会话。
+- **Remote MCP 限流按工具调用计数**：批量请求内每个写调用各消耗一个写配额（此前一个 POST 只计一次，可绕过写限流）；JSON-RPC batch 上限 20 条。
+- **Remote MCP 写工具分类取自注册表**：改用工具 `readOnlyHint` 注解判定读写，未注册工具按写处理，新增写工具不会再被误判为读。
+- **Remote MCP 强制要求公开 URL**：开启 `WARDEN_MCP_ENABLED=true` 时必须设置 `WARDEN_PUBLIC_CONTROL_URL`，否则控制面启动失败；审批链接不再从请求 `Host` / `X-Forwarded-Proto` 推导。
+- **拓扑接口权限门槛收紧**：`GET /api/v1/topology` 由 `warden:resources:read` 提升为租户管理员（`RequireTenantAdmin`），与 `/connectors`、`/policy-rules` 及前端导航声明一致。此前普通项目成员可拿到全租户连接器与中间件清单（含 endpoint）。
+- **弹窗统一走 portal**：新增 `ModalLayer` 组件，`createPortal` 到 `document.body`，统一处理 Esc 关闭、初始焦点移入与 Tab 焦点环绕；修复弹窗被侧边栏遮挡、遮罩点击无效、修改密码弹窗无法按 Esc 关闭的问题。
+- **审计页支持加载更早**：`AuditPage` 由固定取前 200 条改为 offset 追加式分页，标题显示已加载条数；切换筛选条件时重置回第一页。
+- **前端路由守卫与导航声明对齐**：路由按侧边栏同一份能力表动态校验，被隐藏的菜单项无法通过直接输入 URL 访问（详情路由继承列表页门槛）。
+
+### 升级注意
+
+- 升级本版本前，若生产已开启 Remote MCP（`WARDEN_MCP_ENABLED=true`），必须确认 `WARDEN_PUBLIC_CONTROL_URL` 已配置，否则控制面会在启动时退出。
+- 部署脚本变更需重新安装到部署机（`sudo install -m 755 scripts/deploy-compose.sh /usr/local/bin/warden-deploy`），或依赖部署脚本自更新逻辑从新版本镜像获取。
+- 拓扑接口门槛提升后，非租户管理员的自动化调用会收到 403；如确需读取拓扑，请改用租户管理员身份。
 
 （暂无其他）
 

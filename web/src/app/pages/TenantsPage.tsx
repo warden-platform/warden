@@ -18,6 +18,7 @@ import {
 } from '../../shared/api'
 import { ErrorState, LoadingState } from '../components/States'
 import { Kpi } from '../components/Kpi'
+import { ModalLayer } from '../components/ModalLayer'
 import { useApp } from '../components/Toast'
 import { EMPTY_ARRAY, useApiQuery } from '../lib/useApiQuery'
 
@@ -342,8 +343,7 @@ export function TenantsPage() {
       </section>
 
       {selected && (
-        <div className="modal-layer" role="presentation">
-          <button className="modal-scrim" aria-label="关闭租户详情" onClick={() => setSelected(null)} />
+        <ModalLayer onClose={() => setSelected(null)} label="关闭租户详情">
           <section className="tenant-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="tenant-detail-title">
             <header className="tenant-detail-header">
               <div>
@@ -503,7 +503,7 @@ export function TenantsPage() {
               </section>
             </div>
           </section>
-        </div>
+        </ModalLayer>
       )}
     </div>
   )

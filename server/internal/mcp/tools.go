@@ -194,6 +194,24 @@ func hasCapability(capabilities []string, required string) bool {
 	return false
 }
 
+// IsWriteTool reports whether a tool mutates state, derived from its
+// readOnlyHint annotation rather than a hardcoded name list. Unknown tools are
+// treated as writes so a newly added tool can never be rate limited as a read.
+func IsWriteTool(tools []Tool, name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	for _, tool := range tools {
+		if tool.Name != name {
+			continue
+		}
+		readOnly, ok := tool.Annotations["readOnlyHint"].(bool)
+		return !ok || !readOnly
+	}
+	return true
+}
+
 func objectSchema(properties map[string]any, required []string) map[string]any {
 	obj := map[string]any{
 		"type":                 "object",

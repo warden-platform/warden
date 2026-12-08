@@ -16,6 +16,7 @@
 # 迁移策略（可在 /etc/warden/deploy.env 覆盖）：
 #   MIGRATION_MODE=auto  只应用「新版本发布清单 − 上一版本发布清单」的差量（默认）
 #                        默认假定已发布迁移文件不再修改；若修正了已发布迁移，用 all 重放
+#                        读不到上一版本清单时**中止**，不会回退为全量重放
 #   MIGRATION_MODE=all   重放新版本清单中的全部迁移（清单内迁移必须幂等；注意
 #                        106 会无条件撤销全部会话，触发全员重登）
 #   MIGRATION_MODE=skip  不执行迁移（数据库由外部系统托管时使用）
@@ -23,6 +24,8 @@
 #                                （PG_USER 必须是表 owner/迁移角色，不能是受 RLS 约束的 warden_app）
 #   SKIP_DB_BACKUP=1     跳过迁移前的自动 pg_dump -Fc（默认会备份）
 #   KEEP_DB_BACKUPS      保留最近几份数据库备份，默认 5
+# 每个迁移文件默认以单事务（psql -1）执行，失败整体回滚；自带 BEGIN/COMMIT 的
+# 迁移文件保持原样执行，避免内部 COMMIT 提前结束外层事务。
 # 迁移文件与清单直接从新版本控制面镜像的 /app-artifacts 读取，不依赖宿主机仓库。
 #
 # 脚本自更新：维护者发布流水线把本脚本打成独立的 warden-deploy 小镜像
@@ -159,6 +162,20 @@ compose_exec() { docker compose -f "$COMPOSE_FILE" "$@"; }
 
 psql_exec() {
   compose_exec exec -T "$PG_SERVICE" psql -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" "$@"
+}
+
+# 应用单个迁移文件。
+# 不带事务时，中途失败会留下「半迁移」状态，只能靠备份恢复；因此默认用 -1
+# 把整个文件包成单事务，失败即整体回滚。
+# 例外：文件自带 BEGIN/COMMIT 时不能再叠加 -1 —— psql 的外层 BEGIN 会被内部
+# COMMIT 提前结束，后续语句脱离事务，原子性反而更差。这类文件保持原样执行。
+psql_apply_file() {
+  local file="$1"
+  if grep -qiE '^[[:space:]]*(BEGIN|COMMIT)[[:space:]]*;' "$file"; then
+    psql_exec <"$file"
+    return
+  fi
+  psql_exec -1 <"$file"
 }
 
 postgres_running() {
@@ -335,8 +352,14 @@ apply_migrations() {
         echo "==> 迁移模式 auto：对比上一版本 $PREV_VERSION 的发布清单"
         grep -Fxvf "$prev_dir/migrations.txt" "$new_dir/migrations.txt" >"$pending" || true
       else
-        echo "==> 迁移模式 auto：读不到上一版本（${PREV_VERSION:-未知}）的清单，回退为全量重放" >&2
-        cp "$new_dir/migrations.txt" "$pending"
+        # 不再静默回退全量重放：106 会无条件撤销全部会话（全员重登），
+        # 一次 docker inspect / pull 失败就足以触发。读不到上一版本清单时
+        # 中止，由人显式确认后用 MIGRATION_MODE=all 重跑。
+        echo "迁移模式 auto：读不到上一版本（${PREV_VERSION:-未知}）的发布清单，无法计算差量。" >&2
+        echo "为避免误触发全量重放（如 106 撤销全部会话），本次部署中止。" >&2
+        echo "确认需要全量重放后，请显式设置 MIGRATION_MODE=all 重新执行；" >&2
+        echo "若数据库由外部系统托管，请设置 MIGRATION_MODE=skip。" >&2
+        return 1
       fi
       ;;
   esac
@@ -365,7 +388,7 @@ apply_migrations() {
       return 1
     fi
     echo "    applying $f"
-    if ! psql_exec <"$new_dir/sql/$f" >/dev/null; then
+    if ! psql_apply_file "$new_dir/sql/$f" >/dev/null; then
       echo "迁移失败并终止（控制面仍为 ${PREV_VERSION:-当前版本}）: $f" >&2
       return 1
     fi
