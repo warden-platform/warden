@@ -639,8 +639,7 @@ func (d mysqlDialect) TableOptionsFingerprint(spec TableCreateSpec) string {
 	if spec.CharacterSet != "" {
 		charset = spec.CharacterSet
 	}
-	return "e:" + strings.ToLower(engine) + "\ncs:" + strings.ToLower(charset) +
-		"\nco:" + strings.ToLower(spec.Collation) + "\n"
+	return mysqlTableOptionsText(engine, charset, spec.Collation)
 }
 
 func (d mysqlDialect) SchemaOptionsFingerprint(spec SchemaCreateSpec) string {
@@ -659,8 +658,50 @@ func (mysqlDialect) LiveTableOptions(ctx context.Context, db *sql.DB, schema, ta
 	engine, _ := info["engine"].(string)
 	charset, _ := info["charset"].(string)
 	collation, _ := info["collation"].(string)
+	return mysqlTableOptionsText(engine, charset, collation), nil
+}
+
+// mysqlTableOptionsText 是 MySQL 表级选项指纹的统一文本形式，目标侧与线上侧
+// 必须走同一个函数，否则幂等比较会因格式差异误判。
+func mysqlTableOptionsText(engine, charset, collation string) string {
 	return "e:" + strings.ToLower(engine) + "\ncs:" + strings.ToLower(charset) +
-		"\nco:" + strings.ToLower(collation) + "\n", nil
+		"\nco:" + strings.ToLower(collation) + "\n"
+}
+
+// parseMySQLTableOptionsText 还原 mysqlTableOptionsText 的三段值。
+func parseMySQLTableOptionsText(text string) (engine, charset, collation string) {
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "e:"):
+			engine = strings.TrimPrefix(line, "e:")
+		case strings.HasPrefix(line, "cs:"):
+			charset = strings.TrimPrefix(line, "cs:")
+		case strings.HasPrefix(line, "co:"):
+			collation = strings.TrimPrefix(line, "co:")
+		}
+	}
+	return engine, charset, collation
+}
+
+// ResolveTableOptionsFingerprint 用线上值补齐未显式指定的表级选项。
+// MySQL 在 CREATE TABLE 未指定 collation 时采用字符集的默认排序规则，
+// 该默认值只能从服务器读取，因此重放比较必须以线上值为准。
+func (d mysqlDialect) ResolveTableOptionsFingerprint(ctx context.Context, db *sql.DB, spec TableCreateSpec, schema, table string) (string, error) {
+	live, err := d.LiveTableOptions(ctx, db, schema, table)
+	if err != nil {
+		return "", err
+	}
+	engine, charset, collation := parseMySQLTableOptionsText(live)
+	if spec.Engine != "" {
+		engine = spec.Engine
+	}
+	if spec.CharacterSet != "" {
+		charset = spec.CharacterSet
+	}
+	if spec.Collation != "" {
+		collation = spec.Collation
+	}
+	return mysqlTableOptionsText(engine, charset, collation), nil
 }
 
 // NormalizeLiveColumnType folds a stored information_schema COLUMN_TYPE into the

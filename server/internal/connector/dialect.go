@@ -133,6 +133,15 @@ type DatabaseDialect interface {
 	// LiveTableOptions 返回线上表的规范化表级选项，必须与
 	// TableOptionsFingerprint 的格式一致；不支持时返回 ""。
 	LiveTableOptions(ctx context.Context, db *sql.DB, schema, table string) (string, error)
+
+	// ResolveTableOptionsFingerprint 用线上表的实际选项补齐目标定义中未显式
+	// 指定的表级选项，返回与 LiveTableOptions 同形的规范化文本。
+	//
+	// 未显式指定的 engine/字符集/排序规则由服务器默认值决定，预览阶段不查询
+	// 服务器就无法预知，因此幂等重放必须用线上值补齐后再比较，否则「未指定
+	// collation」的请求会被误判为定义冲突。显式指定的选项必须保持目标值，
+	// 由调用方比较后判定冲突。不支持表级选项的方言返回 ""。
+	ResolveTableOptionsFingerprint(ctx context.Context, db *sql.DB, spec TableCreateSpec, schema, table string) (string, error)
 	// NormalizeLiveColumnType 把线上列类型折叠成与 RenderColumnType 一致的
 	// 规范形式，使目标定义与线上定义可以比对指纹。
 	NormalizeLiveColumnType(value string) string

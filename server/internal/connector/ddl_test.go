@@ -1,8 +1,12 @@
 package connector
 
 import (
+	"context"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
 )
 
 func TestMySQLRenderColumnType(t *testing.T) {
@@ -332,5 +336,71 @@ func TestPostgresRenderColumnDefaultEscapesQuotes(t *testing.T) {
 	}
 	if got != "'o''clock'" {
 		t.Errorf("PostgreSQL literal = %q, want %q", got, "'o''clock'")
+	}
+}
+
+// 未显式指定的表级选项由服务器默认值决定，重放比较必须用线上值补齐，
+// 否则「未指定 collation」的请求会被误判为 TABLE_DEFINITION_CONFLICT。
+func TestMySQLResolveTableOptionsAdoptsLiveDefaults(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	expectLive := func() {
+		mock.ExpectQuery(regexp.QuoteMeta("FROM information_schema.tables WHERE table_schema=? AND table_name=?")).
+			WithArgs("demo", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"engine", "table_collation", "table_rows", "data_length", "update_time"}).
+				AddRow("InnoDB", "utf8mb4_0900_ai_ci", 3, 16384, nil))
+	}
+
+	expectLive()
+	got, err := (mysqlDialect{}).ResolveTableOptionsFingerprint(context.Background(), db, TableCreateSpec{}, "demo", "orders")
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if want := "e:innodb\ncs:utf8mb4\nco:utf8mb4_0900_ai_ci\n"; got != want {
+		t.Errorf("unspecified options must adopt live values:\n got: %q\nwant: %q", got, want)
+	}
+
+	// 显式指定的选项必须保持目标值，由调用方比较后判定冲突。
+	expectLive()
+	got, err = (mysqlDialect{}).ResolveTableOptionsFingerprint(context.Background(), db,
+		TableCreateSpec{Engine: "MyISAM", CharacterSet: "latin1", Collation: "latin1_bin"}, "demo", "orders")
+	if err != nil {
+		t.Fatalf("resolve explicit: %v", err)
+	}
+	if want := "e:myisam\ncs:latin1\nco:latin1_bin\n"; got != want {
+		t.Errorf("explicit options must win:\n got: %q\nwant: %q", got, want)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// 目标侧与线上侧必须走同一个选项文本函数，格式漂移会让幂等比较永远失败。
+func TestMySQLTableOptionsTextRoundTrip(t *testing.T) {
+	text := mysqlTableOptionsText("InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci")
+	engine, charset, collation := parseMySQLTableOptionsText(text)
+	if engine != "innodb" || charset != "utf8mb4" || collation != "utf8mb4_0900_ai_ci" {
+		t.Fatalf("round trip = (%q,%q,%q)", engine, charset, collation)
+	}
+	spec := TableCreateSpec{Engine: "InnoDB", CharacterSet: "utf8mb4", Collation: "utf8mb4_0900_ai_ci"}
+	if (mysqlDialect{}).TableOptionsFingerprint(spec) != text {
+		t.Errorf("target fingerprint text drifted from live text:\n got: %q\nwant: %q",
+			mysqlDialect{}.TableOptionsFingerprint(spec), text)
+	}
+}
+
+// PostgreSQL 没有表级选项，两侧都必须是空串。
+func TestPostgresTableOptionsAlwaysEmpty(t *testing.T) {
+	got, err := (postgresDialect{}).ResolveTableOptionsFingerprint(context.Background(), nil, TableCreateSpec{}, "demo", "orders")
+	if err != nil || got != "" {
+		t.Fatalf("postgres options = %q, err = %v", got, err)
+	}
+	if (postgresDialect{}).TableOptionsFingerprint(TableCreateSpec{}) != "" {
+		t.Error("postgres target options must be empty")
 	}
 }

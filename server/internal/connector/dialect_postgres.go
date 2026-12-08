@@ -663,10 +663,16 @@ func (d postgresDialect) quoteColumnListWithDirs(columns, dirs []string) string 
 	return strings.Join(quoted, ",")
 }
 
-func (postgresDialect) TableOptionsFingerprint(TableCreateSpec) string { return "" }
+func (postgresDialect) TableOptionsFingerprint(TableCreateSpec) string   { return "" }
 func (postgresDialect) SchemaOptionsFingerprint(SchemaCreateSpec) string { return "" }
 
 func (postgresDialect) LiveTableOptions(context.Context, *sql.DB, string, string) (string, error) {
+	return "", nil
+}
+
+// ResolveTableOptionsFingerprint 对 PostgreSQL 恒为空：PG 没有表级
+// engine/字符集/排序规则，目标侧与线上侧的选项指纹都是 ""。
+func (postgresDialect) ResolveTableOptionsFingerprint(context.Context, *sql.DB, TableCreateSpec, string, string) (string, error) {
 	return "", nil
 }
 
