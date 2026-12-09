@@ -93,6 +93,51 @@
   textarea:focus-visible {
     @apply outline-none ring-2 ring-brand/30 ring-offset-0;
   }
+  /* ---------- 统一裸 <select> 外观 ----------
+     @tailwindcss/forms 的 base reset 给所有 select 写死了浅色底 / gray-500 边 /
+     直角，暗色模式下不随主题；容器规则里的 px-* 还会把它预留的 padding-right
+     挤掉，长文案直接压到箭头上。这里统一收敛为设计系统 token。
+     注意：本规则在 @layer base，components 层的任何规则（.form-grid select、
+     .select-wrap select 等）都必然覆盖它，所以只影响真正“裸”的 select。 */
+  select {
+    appearance: none;
+    border-radius: 0.5rem;
+    border-color: #d8dee9;
+    background-color: #ffffff;
+    color: #1a2332;
+    padding-right: 2rem;
+    cursor: pointer;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3E%3Cpath stroke='%235b6b82' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 1.25rem 1.25rem;
+  }
+  :root.dark select {
+    border-color: #1d2634;
+    background-color: #182233;
+    color: #e7edf5;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3E%3Cpath stroke='%238fa0b6' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3E%3C/svg%3E");
+  }
+  select:disabled {
+    cursor: not-allowed;
+  }
+  /* ---------- 统一裸 <input>/<textarea> 配色 ----------
+     与 select 同一根因：forms 插件写死 background-color:#fff，暗色模式下裸 input
+     会是刺眼的白底（实测 .onboarding-body / .scope-card 内确实如此）。
+     只改配色，不动 padding / 字号 / 圆角，避免影响已有容器规则的布局。 */
+  input:where(:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file'])),
+  textarea {
+    border-color: #d8dee9;
+    background-color: #ffffff;
+    color: #1a2332;
+    border-radius: 0.5rem;
+  }
+  :root.dark input:where(:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file'])),
+  :root.dark textarea {
+    border-color: #1d2634;
+    background-color: #182233;
+    color: #e7edf5;
+  }
   ::-webkit-scrollbar {
     width: 10px;
     height: 10px;
@@ -466,6 +511,10 @@
   .form-grid select {
     @apply h-10;
   }
+  /* px-3 会把 base 层为箭头预留的 padding-right 压回 0.75rem，长文案压到箭头上。 */
+  .form-grid select {
+    padding-right: 2rem;
+  }
   .form-grid textarea {
     @apply leading-relaxed;
   }
@@ -499,18 +548,27 @@
   }
   .select-wrap select {
     @apply h-full w-full cursor-pointer appearance-none rounded-lg border-0 bg-transparent py-0 pl-3 pr-8 text-sm text-content-subtle outline-none;
+    /* 箭头由同级 <ChevronDown> 承担，必须关掉 base 层注入的背景箭头，否则出现双箭头。 */
+    background-image: none;
   }
+  /* base 层的 :root.dark select 特异性高于 .select-wrap select（Tailwind v3 的
+     @layer 只决定输出顺序、不构成原生 cascade layer），必须显式再压一次。 */
   :root.dark .select-wrap select {
-    @apply text-content-dark-subtle;
+    @apply bg-transparent text-content-dark-subtle;
+    background-image: none;
   }
   .select-wrap svg {
     @apply pointer-events-none absolute right-2 text-content-subtle;
+  }
+  :root.dark .select-wrap svg {
+    @apply text-content-dark-subtle;
   }
   .select-wrap.full {
     @apply h-10 w-full;
   }
   .account-role-select {
     @apply min-w-[132px] rounded-lg border border-border bg-surface px-3 py-1.5 text-sm text-content-subtle;
+    padding-right: 2rem;
   }
   :root.dark .account-role-select {
     @apply border-border-dark bg-surface-dark text-content-dark-subtle;
@@ -2323,6 +2381,7 @@
   .member-add-row select,
   .member-controls select {
     @apply rounded-lg border border-border bg-surface px-3 py-2 text-sm text-content;
+    padding-right: 2rem;
   }
   .member-add-row select:first-child {
     @apply min-w-0 flex-1;
@@ -2382,6 +2441,7 @@
   }
   .settings-control select {
     @apply min-w-[130px] rounded-lg border border-border bg-surface px-3 py-2 text-sm text-content;
+    padding-right: 2rem;
   }
   :root.dark .settings-control select {
     @apply border-border-dark bg-surface-dark text-content-dark;
@@ -3090,6 +3150,10 @@
   .database-builder-filter-row select,
   .database-builder-filter-row input {
     @apply h-8 min-w-0 flex-1 rounded border border-border bg-surface px-2 text-xs text-content;
+  }
+  .database-builder-filter-row select {
+    padding-right: 1.75rem;
+    background-size: 1rem 1rem;
   }
   :root.dark .database-builder-filter-row select,
   :root.dark .database-builder-filter-row input {
@@ -5899,13 +5963,32 @@
   gap: 4px;
   min-width: 220px;
 }
+/* 邀请表单的控件必须与 .primary-button 严格同高同字号，否则 align-items:flex-end
+   只会对齐底边、顶边错开 1px（输入框 21+16+2=39px vs 按钮 min-h 38px）。
+   select 的配色与箭头由 base 层全局规则提供；input 不在其列，需自己声明。 */
 .invitation-form input,
 .invitation-form select {
-  padding: 8px 10px;
-  border-radius: 8px;
+  height: 38px;
+  padding: 0 0.75rem;
+  border-radius: 0.5rem;
   border: 1px solid #d8dee9;
-  background: transparent;
-  color: inherit;
+  background-color: #ffffff;
+  color: #1a2332;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  box-shadow: 0 1px 2px 0 rgb(2 8 20 / 0.06);
+}
+.invitation-form select {
+  padding-right: 2rem;
+}
+:root.dark .invitation-form input {
+  border-color: #1d2634;
+  background-color: #182233;
+  color: #e7edf5;
+}
+/* 按钮本身是 min-h-[38px]，显式钉死高度，避免文案或图标变化把这一行顶歪。 */
+.invitation-form .primary-button {
+  height: 38px;
 }
 .unaffiliated-invites {
   display: flex;
