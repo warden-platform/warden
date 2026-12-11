@@ -638,6 +638,29 @@ func TestCredentialResolveEndpoint(t *testing.T) {
 		t.Fatalf("cross-connector resolve returned %d: %s", resp.Code, resp.Body.String())
 	}
 
+	// A disabled integration must stop releasing its bound credential. Binding,
+	// connector ownership and tenant all still match here, so without an explicit
+	// status check the plaintext stays readable after an operator disables it.
+	if _, err := pool.Exec(ctx, `UPDATE integrations SET status='DISABLED' WHERE id=$1`, integrationID); err != nil {
+		t.Fatal(err)
+	}
+	resp = signedResolve(connectorID, connectorKey, integrationID, "gitlab-token")
+	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "INTEGRATION_NOT_ACTIVE") {
+		t.Fatalf("disabled integration resolve returned %d: %s", resp.Code, resp.Body.String())
+	}
+	if strings.Contains(resp.Body.String(), "resolve-secret-value") {
+		t.Fatalf("disabled integration resolve leaked plaintext: %s", resp.Body.String())
+	}
+	// Re-enabling restores resolution, proving the status is the only gate and
+	// the rejection above was not a side effect of an earlier step.
+	if _, err := pool.Exec(ctx, `UPDATE integrations SET status='ACTIVE' WHERE id=$1`, integrationID); err != nil {
+		t.Fatal(err)
+	}
+	resp = signedResolve(connectorID, connectorKey, integrationID, "gitlab-token")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("re-enabled integration resolve returned %d: %s", resp.Code, resp.Body.String())
+	}
+
 	// Unknown credential resolves to 404.
 	resp = signedResolve(connectorID, connectorKey, "", "missing-token")
 	if resp.Code != http.StatusNotFound {
