@@ -341,6 +341,14 @@ func (h *Handler) ResolveCredentialValue(w http.ResponseWriter, r *http.Request)
 			jsonError(w, http.StatusForbidden, "CREDENTIAL_TENANT_MISMATCH", "凭据与 Connector 不属于同一租户")
 			return
 		}
+		// 停用的 Integration 必须是凭证释放的硬边界。上面的校验只确认绑定关系、
+		// 归属 Connector 与租户是否正确，没有校验集成当前是否仍然启用，因此管理员
+		// 禁用 Integration 之后，持有合法 Connector 密钥的调用方仍能用原
+		// integrationId + 凭据名读走明文，且没有任何时间窗口限制。
+		if ig.Status != domain.IntegrationActive {
+			jsonError(w, http.StatusForbidden, "INTEGRATION_NOT_ACTIVE", "凭据绑定的集成已停用")
+			return
+		}
 	}
 	value, err := h.credentialCipher.Decrypt(cred.EncryptedValue)
 	if err != nil {
