@@ -2098,6 +2098,11 @@ func (r *ExecutionRepo) ListByTraceID(ctx context.Context, traceID string) ([]Tr
 	return result, rows.Err()
 }
 
+// seededAdminPrincipalID 镜像 control 包的 adminPrincipalID（migration 002_seed.sql）。
+// ClaimTasks 需要复现 principalProjectAccess 的 tenant_admin 豁免，但 storage 层不能
+// 依赖 control 层，因此在此镜像该值。两者必须保持一致。
+const seededAdminPrincipalID = "00000000-0000-0000-0000-000000000003"
+
 func (r *ExecutionRepo) ClaimTasks(ctx context.Context, connectorID string, limit int) ([]domain.TaskEnvelope, error) {
 	tenantID := repositoryTenant(ctx)
 	tx, err := r.pool.Begin(ctx)
@@ -2121,6 +2126,44 @@ func (r *ExecutionRepo) ClaimTasks(ctx context.Context, connectorID string, limi
 			AND claim_res.status='ACTIVE' AND claim_res.connector_id=e.connector_id
 			AND claim_res.metadata->>'integrationDeleted' IS DISTINCT FROM 'true'
 			AND claim_res.metadata->>'connectorDeleted' IS DISTINCT FROM 'true'
+			-- 派发时重新确认授权依据仍然成立。创建与审批时的校验无法覆盖“授权之后、
+			-- 派发之前被撤销”的窗口：管理员禁用 Integration、移除项目成员或收回资源
+			-- 项目范围之后，已排队的任务不应再被派发。
+			-- 原生资源（integration_id IS NULL）不受此约束；Integration 被硬删除时
+			-- integration_id 由 ON DELETE SET NULL 置空，由上面的 integrationDeleted 标记兜底。
+			AND (claim_res.integration_id IS NULL OR EXISTS (
+				SELECT 1 FROM integrations ig
+				WHERE ig.id = claim_res.integration_id AND ig.tenant_id=$2 AND ig.status = 'ACTIVE'
+			))
+			-- 成员资格语义须与 control 层的 principalProjectAccess(execute=true) 保持一致：
+			-- 租户未开启 projectMembershipEnforcement 时放行，tenant_admin 豁免，
+			-- 否则要求存在 ACTIVE 且非 VIEWER 的成员记录（VIEWER 不能发起执行）。
+			AND (
+				e.acting_project_id IS NULL
+				OR NOT COALESCE((SELECT (t.settings->>'projectMembershipEnforcement')::boolean
+					FROM tenants t WHERE t.slug=$2), false)
+				OR p.id = $4::uuid
+				OR p.metadata->>'role' = 'tenant_admin'
+				OR EXISTS (
+					SELECT 1 FROM project_memberships pm
+					WHERE pm.tenant_id=$2 AND pm.project_id = e.acting_project_id
+						AND pm.principal_id = e.principal_id
+						AND pm.status = 'ACTIVE' AND pm.role <> 'VIEWER'
+				)
+			)
+			-- 资源项目范围：ALL_PROJECTS 对租户内全部项目开放；SELECTED_PROJECTS 要求
+			-- 执行项目仍在绑定中；UNASSIGNED 表示资源未开放给任何项目，必须拒绝。
+			-- INHERITED 的实际项目由 EffectiveProjectID 的多层 COALESCE 决定，无法在
+			-- 这里安全复现，因此不校验——范围变更由撤销对应 grant 兜底。
+			AND (
+				e.acting_project_id IS NULL
+				OR claim_res.project_scope_mode IN ('ALL_PROJECTS','INHERITED')
+				OR (claim_res.project_scope_mode = 'SELECTED_PROJECTS' AND EXISTS (
+					SELECT 1 FROM resource_project_bindings b
+					WHERE b.tenant_id=$2 AND b.resource_id = claim_res.id
+						AND b.project_id = e.acting_project_id
+				))
+			)
 		ORDER BY e.created_at
 		FOR UPDATE OF e SKIP LOCKED LIMIT $3
 	)
@@ -2134,7 +2177,7 @@ func (r *ExecutionRepo) ClaimTasks(ctx context.Context, connectorID string, limi
 		COALESCE(res.namespace,''), COALESCE(res.integration_id::text,''), act.name, act.version, act.risk_level,
 			e.parameters, e.parameter_hash, g.id, COALESCE(g.request_id::text,''), g.scope_hash, g.expires_at, e.trace_id,
 			e.dispatch_token::text, e.attempt`
-	rows, err := tx.Query(ctx, query, connectorID, tenantID, limit)
+	rows, err := tx.Query(ctx, query, connectorID, tenantID, limit, seededAdminPrincipalID)
 	if err != nil {
 		return nil, err
 	}
