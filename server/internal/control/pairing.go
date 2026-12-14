@@ -173,43 +173,46 @@ func (h *Handler) GetOperatorPairing(w http.ResponseWriter, r *http.Request) {
 		databaseUnavailable(w)
 		return
 	}
-	var status string
-	var connectorID *string
-	var encryptedKey []byte
-	var config map[string]any
-	var expiresAt time.Time
-	var connectorType string
-	var machineMetadata map[string]any
-	pairingID := r.PathValue("id")
-	token := bearerToken(r)
-	currentHash := hashBootstrapToken(token)
-	legacyHash := hashLegacyBootstrapToken(token)
-	err := h.pool.QueryRow(r.Context(), `SELECT status, connector_id, task_key_ciphertext, config, expires_at,
-		connector_type, machine_metadata
-		FROM cluster_pairings WHERE id=$1 AND bootstrap_token_hash IN ($2,$3)`,
-		pairingID, currentHash, legacyHash).Scan(&status, &connectorID, &encryptedKey, &config, &expiresAt,
-		&connectorType, &machineMetadata)
-	if err != nil {
-		jsonError(w, http.StatusUnauthorized, "INVALID_PAIRING_TOKEN", "配对凭证无效")
+	auth, ok := h.authorizePairingRequest(w, r)
+	if !ok {
 		return
 	}
-	if currentHash != legacyHash {
-		_, _ = h.pool.Exec(r.Context(), `UPDATE cluster_pairings SET bootstrap_token_hash=$2,updated_at=now()
-			WHERE id=$1 AND bootstrap_token_hash=$3`, pairingID, currentHash, legacyHash)
-	}
+	status := auth.status
+	connectorID := auth.connectorID
+	encryptedKey := auth.encryptedKey
+	config := auth.config
+	expiresAt := auth.expiresAt
+	connectorType := auth.connectorType
+	machineMetadata := auth.machineMetadata
 	if status == "PENDING" && time.Now().After(expiresAt) {
 		status = "EXPIRED"
-		_, _ = h.pool.Exec(r.Context(), `UPDATE cluster_pairings SET status='EXPIRED', updated_at=now() WHERE id=$1`, r.PathValue("id"))
+		_, _ = h.pool.Exec(r.Context(), `UPDATE cluster_pairings SET status='EXPIRED', updated_at=now() WHERE id=$1`, auth.pairingID)
 	}
-	response := map[string]any{"status": status, "expiresAt": expiresAt}
+	// 鉴权来源与凭证寿命随轮询下发，目标端据此在过期前主动轮换，而不是过期后
+	// 静默 401。credentialExpiresAt 只在凭 Operator Credential 认证时存在。
+	response := map[string]any{
+		"status": status, "expiresAt": expiresAt,
+		"authenticatedBy": auth.authKind, "bootstrapRetired": auth.bootstrapExchangedAt != nil,
+	}
+	if auth.credentialExpiresAt != nil {
+		response["credentialExpiresAt"] = *auth.credentialExpiresAt
+	}
 	if (status == "CONFIRMED" || status == "READY" || status == "DELETE_REQUESTED") && connectorID != nil {
-		taskKey, err := h.credentialCipher.Decrypt(encryptedKey)
-		if err != nil {
-			jsonError(w, http.StatusInternalServerError, "CREDENTIAL_DECRYPT_FAILED", "读取 Connector 凭证失败")
-			return
-		}
 		response["connectorId"] = *connectorID
-		response["taskSigningKey"] = base64.RawStdEncoding.EncodeToString(taskKey)
+		// taskSigningKey 只在兼容期随 bootstrap token 下发：尚未换发的存量 Operator /
+		// Connector 靠轮询拿到签名密钥。换发之后密钥已在换发响应里一次性交付，
+		// 轮询不再重复返回——否则一个长期静态凭证就能反复读取任务签名密钥。
+		if auth.authKind == pairingAuthBootstrap {
+			taskKey, err := h.credentialCipher.Decrypt(encryptedKey)
+			if err != nil {
+				jsonError(w, http.StatusInternalServerError, "CREDENTIAL_DECRYPT_FAILED", "读取 Connector 凭证失败")
+				return
+			}
+			response["taskSigningKey"] = base64.RawStdEncoding.EncodeToString(taskKey)
+		}
+		if config == nil {
+			config = map[string]any{}
+		}
 		// The Operator uses this live allowlist to grant the connector access only
 		// to credentials referenced by its own enabled integrations. Keeping the
 		// list out of the persisted pairing config means integration changes are
@@ -311,18 +314,27 @@ func (h *Handler) MarkOperatorPairingDeleted(w http.ResponseWriter, r *http.Requ
 		databaseUnavailable(w)
 		return
 	}
-	token := bearerToken(r)
-	currentHash := hashBootstrapToken(token)
-	legacyHash := hashLegacyBootstrapToken(token)
-	var connectorID string
-	err := h.pool.QueryRow(r.Context(), `UPDATE cluster_pairings SET status='DELETED',bootstrap_token_hash=$2,updated_at=now()
-		WHERE id=$1 AND bootstrap_token_hash IN ($2,$3) AND status IN ('DELETE_REQUESTED','DELETED')
-		RETURNING connector_id`, r.PathValue("id"), currentHash, legacyHash).Scan(&connectorID)
-	if err != nil {
-		jsonError(w, http.StatusUnauthorized, "INVALID_PAIRING_TOKEN", "配对凭证无效")
+	auth, ok := h.authorizePairingRequest(w, r)
+	if !ok {
 		return
 	}
-	_, _ = h.adminPool.Exec(r.Context(), `UPDATE connectors SET status='DISABLED', updated_at=now() WHERE id=$1`, connectorID)
+	// 不再改写 bootstrap_token_hash：鉴权已由 authorizePairingRequest 完成，凭
+	// Operator Credential 确认清理时更不能动 bootstrap 摘要。
+	var connectorID *string
+	err := h.pool.QueryRow(r.Context(), `UPDATE cluster_pairings SET status='DELETED', updated_at=now()
+		WHERE id=$1 AND status IN ('DELETE_REQUESTED','DELETED')
+		RETURNING connector_id`, auth.pairingID).Scan(&connectorID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			jsonError(w, http.StatusConflict, "PAIRING_NOT_DELETABLE", "配对当前状态无法确认清理")
+			return
+		}
+		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "确认清理失败")
+		return
+	}
+	if connectorID != nil {
+		_, _ = h.adminPool.Exec(r.Context(), `UPDATE connectors SET status='DISABLED', updated_at=now() WHERE id=$1`, *connectorID)
+	}
 	jsonResp(w, http.StatusOK, map[string]string{"status": "DELETED"})
 }
 
@@ -538,14 +550,19 @@ func (h *Handler) MarkOperatorPairingReady(w http.ResponseWriter, r *http.Reques
 		databaseUnavailable(w)
 		return
 	}
-	token := bearerToken(r)
-	currentHash := hashBootstrapToken(token)
-	legacyHash := hashLegacyBootstrapToken(token)
-	result, err := h.pool.Exec(r.Context(), `UPDATE cluster_pairings SET status='READY',bootstrap_token_hash=$2,ready_at=now(),updated_at=now()
-		WHERE id=$1 AND bootstrap_token_hash IN ($2,$3) AND status IN ('CONFIRMED','READY')`,
-		r.PathValue("id"), currentHash, legacyHash)
-	if err != nil || result.RowsAffected() == 0 {
-		jsonError(w, http.StatusUnauthorized, "INVALID_PAIRING_TOKEN", "配对凭证无效")
+	auth, ok := h.authorizePairingRequest(w, r)
+	if !ok {
+		return
+	}
+	// 鉴权已通过，0 行只可能是状态不匹配，不再混用 401 掩盖状态错误。
+	result, err := h.pool.Exec(r.Context(), `UPDATE cluster_pairings SET status='READY', ready_at=now(), updated_at=now()
+		WHERE id=$1 AND status IN ('CONFIRMED','READY')`, auth.pairingID)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "更新配对状态失败")
+		return
+	}
+	if result.RowsAffected() == 0 {
+		jsonError(w, http.StatusConflict, "PAIRING_NOT_READY", "配对当前状态无法标记为就绪")
 		return
 	}
 	jsonResp(w, http.StatusOK, map[string]string{"status": "READY"})

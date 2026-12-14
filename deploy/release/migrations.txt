@@ -76,3 +76,4 @@
 114_audit_events_append_only.sql
 115_resource_identity_per_integration.sql
 116_credential_tenant_wide.sql
+117_operator_credentials.sql
