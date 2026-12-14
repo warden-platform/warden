@@ -259,6 +259,8 @@ credential_change_actions := {
 	"credential.revoke",
 	"credential.bind",
 	"credential.unbind",
+	"credential.share",
+	"credential.unshare",
 }
 
 decision := object.union(base_decision, {

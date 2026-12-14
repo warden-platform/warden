@@ -3573,6 +3573,29 @@ func (r *CredentialRepo) SetScopeTx(ctx context.Context, tx pgx.Tx, id string, s
 	return err
 }
 
+// SetTenantWideTx atomically marks (share=true) or unmarks (share=false) a
+// credential as shared with every ACTIVE Connector of its tenant.
+//
+// Enabling is refused while the credential still carries purpose bindings, and
+// the check lives inside the UPDATE so a concurrent credential.bind cannot
+// insert a binding between the caller's read and this write. Scope keys other
+// than tenant_wide are preserved. Returns false when no row matched: the
+// credential is gone, no longer ACTIVE, its scope is not a JSON object, or
+// bindings appeared in the meantime.
+func (r *CredentialRepo) SetTenantWideTx(ctx context.Context, tx pgx.Tx, id string, share bool) (bool, error) {
+	command, err := tx.Exec(ctx, `UPDATE credentials
+		SET scope = CASE WHEN $2 THEN scope || jsonb_build_object('tenant_wide', true) ELSE scope - 'tenant_wide' END,
+		    updated_at = now()
+		WHERE id=$1 AND tenant_id=$3 AND status='ACTIVE' AND jsonb_typeof(scope)='object'
+		  AND (NOT $2 OR COALESCE(
+		        CASE WHEN jsonb_typeof(scope->'bindings')='array' THEN jsonb_array_length(scope->'bindings') ELSE 0 END,
+		        0) = 0)`, id, share, repositoryTenant(ctx))
+	if err != nil {
+		return false, err
+	}
+	return command.RowsAffected() == 1, nil
+}
+
 // MarkUsed stamps last_used_at=now() after a successful warden: reference
 // resolution so operators can see which credentials are actually consumed.
 func (r *CredentialRepo) MarkUsed(ctx context.Context, id string) error {

@@ -556,10 +556,31 @@ func TestCredentialResolveEndpoint(t *testing.T) {
 		return resp
 	}
 
-	// Unbound credential: any Connector holding the matching task key may resolve.
+	// Unbound credential: resolution is refused. An empty bindings list used to
+	// mean "any Connector holding the matching task key may resolve", which let
+	// one compromised Connector read every unbound credential of the tenant.
 	resp := signedResolve(connectorID, connectorKey, "", "gitlab-token")
-	if resp.Code != http.StatusOK {
+	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), "CREDENTIAL_UNBOUND") {
 		t.Fatalf("unbound resolve returned %d: %s", resp.Code, resp.Body.String())
+	}
+	if strings.Contains(resp.Body.String(), "resolve-secret-value") {
+		t.Fatalf("unbound resolve leaked plaintext: %s", resp.Body.String())
+	}
+	var lastUsed bool
+	if err := pool.QueryRow(ctx, `SELECT last_used_at IS NOT NULL FROM credentials WHERE name='gitlab-token'`).Scan(&lastUsed); err != nil {
+		t.Fatal(err)
+	}
+	if lastUsed {
+		t.Fatal("a refused resolution must not stamp last_used_at")
+	}
+
+	// An explicit tenant-wide marker re-opens resolution for the whole tenant.
+	if _, err := pool.Exec(ctx, `UPDATE credentials SET scope='{"bindings":[],"tenant_wide":true}'::jsonb WHERE name='gitlab-token'`); err != nil {
+		t.Fatal(err)
+	}
+	resp = signedResolve(connectorID, connectorKey, "", "gitlab-token")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("tenant-wide resolve returned %d: %s", resp.Code, resp.Body.String())
 	}
 	var result struct {
 		Value string `json:"value"`
@@ -570,7 +591,6 @@ func TestCredentialResolveEndpoint(t *testing.T) {
 	if result.Value != "resolve-secret-value" {
 		t.Fatalf("resolved value = %q", result.Value)
 	}
-	var lastUsed bool
 	if err := pool.QueryRow(ctx, `SELECT last_used_at IS NOT NULL FROM credentials WHERE name='gitlab-token'`).Scan(&lastUsed); err != nil {
 		t.Fatal(err)
 	}

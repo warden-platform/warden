@@ -36,6 +36,7 @@ var (
 		regexp.MustCompile(`writeAudit\([^,]*,\s*"([a-z_][a-z0-9_.]*)"`),
 		regexp.MustCompile(`executionEvent\(\s*"([a-z_][a-z0-9_.]*)"`),
 		regexp.MustCompile(`executionAuditEvent\(\s*"([a-z_][a-z0-9_.]*)"`),
+		regexp.MustCompile(`credentialAuditEvent\(\s*"([a-z_][a-z0-9_.]*)"`),
 	}
 	actionFieldPattern = regexp.MustCompile(`Action:\s*"([a-z_][a-z0-9_.]*)"`)
 	auditActionDomainRe = regexp.MustCompile(`^(execution|access_request|grant|connector|integration|policy|credential|account|project|principal|delegation|external_binding|federated|notification|permission_drift|provider_capability|resource|user|authorization|network_connector)\.`)
