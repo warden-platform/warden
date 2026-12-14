@@ -81,10 +81,39 @@ func (r *ProjectMembershipRepo) Upsert(ctx context.Context, projectID, principal
 
 var ErrInvalidProjectMembership = errors.New("project membership project or principal is invalid")
 
+// Disable 停用项目成员，并在同一事务内撤销该成员在该项目上尚未兑现的授权。
+//
+// 停用成员之前只是把 membership 置为 DISABLED，已排队或待审批的任务仍会带着
+// 旧的授权依据继续流转——派发时刻的校验只能拦住"之后新建"的派发，无法让
+// 已经存在的授权在界面上体现为已失效。这里补上与"停用 principal"一致的收敛
+// 语义：ACTIVE grant → REVOKED、PENDING 请求 → CANCELLED、排队任务 → CANCELLED、
+// 已派发任务 → UNKNOWN。
+//
+// 撤销按 principal + acting_project 精确定位，不影响该成员在其它项目的授权。
 func (r *ProjectMembershipRepo) Disable(ctx context.Context, projectID, principalID string) (bool, error) {
 	tenantID := projectTenant(ctx)
-	command, err := r.pool.Exec(ctx, `UPDATE project_memberships SET status='DISABLED',updated_at=now() WHERE tenant_id=$1 AND project_id=$2 AND principal_id=$3`, tenantID, projectID, principalID)
-	return command.RowsAffected() > 0, err
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	command, err := tx.Exec(ctx, `UPDATE project_memberships SET status='DISABLED',updated_at=now() WHERE tenant_id=$1 AND project_id=$2 AND principal_id=$3`, tenantID, projectID, principalID)
+	if err != nil {
+		return false, err
+	}
+	if command.RowsAffected() == 0 {
+		// 成员不存在：不做任何撤销，避免波及同租户其它授权。
+		return false, nil
+	}
+	if _, err := revokeAuthorizations(ctx, tx, tenantID,
+		"PROJECT_MEMBERSHIP_REVOKED", "请求身份已不再是该项目的有效成员",
+		membershipRevocationPredicates, principalID, projectID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *ProjectMembershipRepo) Role(ctx context.Context, projectID, principalID string) (domain.ProjectRole, domain.ProjectMembershipStatus, error) {

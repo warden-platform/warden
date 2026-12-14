@@ -55,7 +55,8 @@ func (h *Handler) UpdateResourceProjectScope(w http.ResponseWriter, r *http.Requ
 	if actor != nil && actor.Principal != nil {
 		actorID = actor.Principal.ID
 	}
-	if err := h.projects.ReplaceResourceScope(r.Context(), r.PathValue("id"), input.Mode, input.ProjectIDs, actorID); err != nil {
+	revoked, err := h.projects.ReplaceResourceScopeWithRevocation(r.Context(), r.PathValue("id"), input.Mode, input.ProjectIDs, actorID)
+	if err != nil {
 		if errors.Is(err, postgres.ErrInvalidProjectScope) {
 			jsonError(w, http.StatusBadRequest, "INVALID_PROJECT_SCOPE", "指定项目不存在、跨租户或范围模式不匹配")
 			return
@@ -75,6 +76,12 @@ func (h *Handler) UpdateResourceProjectScope(w http.ResponseWriter, r *http.Requ
 	if actor != nil && actor.Principal != nil {
 		h.writeNotificationAudit(r.Context(), "project.assigned", r.PathValue("id"), "资源可用项目已更新", map[string]any{
 			"mode": input.Mode, "project_ids": scope.ProjectIDs, "reason": strings.TrimSpace(input.Reason),
+			// 范围收缩会撤销失去依据的授权；把实际收敛掉的记录数一并写进审计，
+			// 否则事后无法判断一次范围变更到底影响了多少在途任务。
+			"revoked_grants":     revoked.RevokedGrants,
+			"cancelled_requests": revoked.CancelledRequests,
+			"cancelled_queued":   revoked.CancelledQueued,
+			"marked_unknown":     revoked.MarkedUnknown,
 		}, actor.Principal.ID, string(actor.Principal.Kind))
 	}
 	jsonResp(w, http.StatusOK, scope)
