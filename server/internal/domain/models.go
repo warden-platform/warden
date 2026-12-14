@@ -623,13 +623,24 @@ const (
 	CredentialExpired CredentialStatus = "EXPIRED"
 )
 
-// CredentialBinding restricts a Warden credential to a specific target. Empty
-// bindings mean "allow all targets"; a non-empty list is enforced on warden:
-// reference resolution and on credential.get scope checks.
+// CredentialBinding restricts a Warden credential to a specific target. A
+// non-empty list is enforced on warden: reference resolution and on
+// credential.get scope checks. An empty list no longer means "allow every
+// target": resolution is refused unless the credential carries an explicit
+// tenant-wide marker (see TenantWide), so an unbound credential can never be
+// read by an arbitrary Connector of the same tenant.
 type CredentialBinding struct {
 	TargetType string `json:"target_type"`
 	TargetName string `json:"target_name"`
 }
+
+// CredentialBindingModeBound / CredentialBindingModeTenantWide name the two
+// mutually exclusive ways a credential may be released to a Connector.
+const (
+	CredentialBindingModeBound      = "bound"
+	CredentialBindingModeTenantWide = "tenant_wide"
+	CredentialBindingModeUnbound    = "unbound"
+)
 
 // Credential is a Warden-managed encrypted credential. The plaintext value never
 // leaves the control plane and is never returned by the API: only
@@ -673,6 +684,33 @@ func (c *Credential) CredentialBindings() []CredentialBinding {
 		}
 	}
 	return bindings
+}
+
+// TenantWide reports whether the credential is explicitly marked as shared with
+// every Connector of its tenant. Only a JSON boolean true counts: strings such
+// as "true", numbers such as 1 and null are all treated as not shared, so a
+// malformed or hand-edited scope can never silently widen access.
+func (c *Credential) TenantWide() bool {
+	if c.Scope == nil {
+		return false
+	}
+	shared, _ := c.Scope["tenant_wide"].(bool)
+	return shared
+}
+
+// BindingMode names how a credential may currently be released: "bound" when it
+// carries purpose bindings, "tenant_wide" when it is explicitly shared with the
+// whole tenant, and "unbound" when neither applies — in which case warden:
+// reference resolution is refused.
+func (c *Credential) BindingMode() string {
+	switch {
+	case len(c.CredentialBindings()) > 0:
+		return CredentialBindingModeBound
+	case c.TenantWide():
+		return CredentialBindingModeTenantWide
+	default:
+		return CredentialBindingModeUnbound
+	}
 }
 
 type ExecutionStatus string
