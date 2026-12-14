@@ -231,6 +231,9 @@ WARDEN_OIDC_CLIENT_SECRET_FILE=/etc/warden/secrets/oidc_client_secret
 | `WARDEN_LINUX_STATE_FILE` | `/var/lib/warden-linux/state.json` | Linux Connector |
 | `WARDEN_LINUX_CREDENTIAL_DIR` | `/etc/warden-linux/credentials` | Linux Connector |
 | `WARDEN_LINUX_HELPER_SOCKET` | `/run/warden-linux/helper.sock` | Linux Helper |
+| `WARDEN_LINUX_HELPER_PUBLIC_KEY_FILE` | `/etc/warden-linux/helper.pub` | Linux Helper |
+| `WARDEN_LINUX_HELPER_ALLOWED_USER` | `warden-linux` | Linux Helper |
+| `WARDEN_LINUX_HELPER_SIGNING_KEY` | 可选；base64 的 32 字节 Ed25519 种子 | 控制面 |
 | `WARDEN_NETWORK_CREDENTIAL_DIR` | `/var/lib/warden-network/credentials` | Network Connector |
 | `WARDEN_HOST_STATE_FILE` | 平台默认 | Host Connector |
 | `WARDEN_OPERATOR_NAMESPACE` / `WARDEN_OPERATOR_ID` | `warden-system` / `warden-operator-<namespace>` | Operator |
@@ -353,6 +356,13 @@ scripts/warden-agent.sh list-actions <resource_id>
 | `docker.container.start` / `stop` / `restart` | v1 | `docker_container` | 按发现时的固定容器 ID 操作白名单容器 |
 
 主机查询与 systemd 只读动作由**非 root** Connector 用固定参数的 `exec.CommandContext` 执行；生命周期动作经 `root:warden-linux 0660` 的 Unix Socket 交给 root Helper。Docker Socket 不授予 `warden-linux` 用户。生命周期动作只接受固定枚举与已发现的稳定资源标识，执行前后实时读状态并写 `_warden_safety` 审计摘要。不提供任意命令、Shell、`docker run/exec/remove`、镜像拉取或参数透传。
+
+Helper 侧另有两道独立于 Connector 的强制边界：
+
+- **调用方身份**：`SO_PEERCRED` 校验连接方 uid 必须等于 `warden-linux`（`WARDEN_LINUX_HELPER_ALLOWED_USER`），同组其他本地进程即使能连上 socket 也会被拒。
+- **控制面签名范围**：生命周期与按目标读取的动作必须携带控制面用 `WARDEN_LINUX_HELPER_SIGNING_KEY` 签发的范围清单，Helper 用安装时固定的 `/etc/warden-linux/helper.pub` 验签，并校验清单绑定的 machine-id 与有效期（10 分钟，Connector 每秒续期）。目标不在清单内、清单过期、签名不符或属于其他主机，一律拒绝。Connector 没有签名私钥，无法自行扩大范围。拒绝会写入 journal（`helper-denied action=… target=… reason=…`）。
+
+Helper 缺少验证公钥、调用方账号或主机标识时拒绝启动。控制面未配置签名密钥时不签发清单，此时新 Helper 会拒绝全部特权动作——升级前必须先在控制面配置该密钥，再重装目标主机。
 
 > 已知限制：`docker.container.list` 当前只返回运行中容器，不等同于 `docker ps -a`；日志结果目前只有行数/大小限制，尚未做敏感信息检测。
 

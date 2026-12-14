@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ type Handler struct {
 	taskSigningKey       []byte
 	jwtSigningKey        []byte
 	credentialCipher     *credentialCipher
+	helperSigningKey     ed25519.PrivateKey
 	adminAPIKey          string
 	registrationAudience string
 	connectorReplays     connectorReplayCache
@@ -157,6 +159,10 @@ func NewHandler(pool *pgxpool.Pool, adminPool *pgxpool.Pool) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	helperSigningKey, err := loadHelperSigningKey()
+	if err != nil {
+		return nil, err
+	}
 	dingTalk, err := loadDingTalkClient()
 	if err != nil {
 		return nil, fmt.Errorf("invalid DingTalk notification configuration: %w", err)
@@ -176,6 +182,7 @@ func NewHandler(pool *pgxpool.Pool, adminPool *pgxpool.Pool) (*Handler, error) {
 		taskSigningKey:       []byte(taskKey),
 		jwtSigningKey:        []byte(jwtKey),
 		credentialCipher:     credentialCipher,
+		helperSigningKey:     helperSigningKey,
 		adminAPIKey:          adminAPIKey,
 		registrationAudience: registrationAudience,
 		dingTalk:             dingTalk,
@@ -296,6 +303,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /downloads/install-network.sh", h.DownloadNetworkInstaller)
 	mux.HandleFunc("GET /downloads/warden-linux-connector-linux/{arch}", h.DownloadLinuxConnector)
 	mux.HandleFunc("GET /downloads/warden-linux-helper-linux/{arch}", h.DownloadLinuxHelper)
+	mux.HandleFunc("GET /downloads/linux-helper-public-key", h.DownloadLinuxHelperPublicKey)
 	mux.HandleFunc("GET /downloads/warden-network-connector-linux/{arch}", h.DownloadNetworkConnector)
 	mux.HandleFunc("GET /downloads/warden-host-connector/{platform}/{arch}", h.DownloadHostConnector)
 	mux.HandleFunc("GET /downloads/warden-operator-chart.tgz", h.DownloadOperatorChart)
