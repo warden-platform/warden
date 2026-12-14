@@ -5,8 +5,21 @@
 
 ## [未发布]
 
+（暂无）
+
+## [0.4.5] - 2026-12-14
+
+安全加固：空绑定凭证默认拒绝解析、Linux Helper 双重边界、Bootstrap Token 换发为可轮换的
+Operator Credential；以及 MCP/CI 加固、UI 权限门槛与审计分页修复。本版本新增数据库迁移
+116 / 117 / 118。
+
 ### 变更
 
+- **空绑定 Credential 默认拒绝解析（安全）**：`ResolveCredentialValue` 现在只接受两类凭证——`bound`（`bindings` 非空，并校验 Integration 绑定、Connector、租户与 ACTIVE 状态）与 `tenant_wide`（`scope.tenant_wide` 必须是 JSON 布尔 `true`），两者皆无返回 `403 CREDENTIAL_UNBOUND`。新增需审批的 `credential.share` / `credential.unshare` 动作，共享与绑定互斥；`credential.bind` 重写 scope 时清除共享标记。迁移 `116_credential_tenant_wide.sql`。
+- **Linux Helper 双重边界（安全）**：Helper 新增 `SO_PEERCRED` 校验（调用方 uid 必须是 `warden-linux`）与控制面 Ed25519 签名范围校验（签名、machine-id、10 分钟 TTL、目标 allowlist）。Connector 只转发签名清单，没有私钥，无法自行扩大范围。新增 `GET /downloads/linux-helper-public-key`，`install.sh` 把公钥固定到 root 只读的 `/etc/warden-linux/helper.pub`；Helper 缺公钥、账号或主机标识时拒绝启动。
+- **Bootstrap Token 换发为可轮换的 Operator Credential（安全）**：新增 `operator_credentials` 表（迁移 117），token 只存 sha256 摘要，partial unique index 保证每个 pairing 同时最多一个 `ACTIVE` 凭证。`POST /api/v1/operator/pairings/{id}/credentials` 换发，bootstrap token 只能换发一次、之后永久退役；`DELETE /api/v1/connectors/{id}/operator-credentials/{credentialId}` 供租户管理员吊销，吊销后不恢复 bootstrap token。轮询端点 `GET /pairings/{id}`、`/ready`、`/deleted` 统一鉴权：`taskSigningKey` 只在兼容期随 bootstrap token 下发，换发后仅在换发响应里返回一次；轮询响应新增 `authenticatedBy` / `bootstrapRetired` / `credentialExpiresAt`；`/ready` 与 `/deleted` 状态不匹配返回 `409`。默认 TTL 30 天（`WARDEN_OPERATOR_CREDENTIAL_TTL`，1 小时～365 天）。
+- **换发幂等重放窗口**：迁移 118。bootstrap 只能换发一次，客户端在收到响应后、写盘前崩溃会永久丢失凭证。换发时用控制面密钥加密暂存 token 明文，窗口默认 5 分钟（`WARDEN_OPERATOR_CREDENTIAL_REPLAY_WINDOW`，1 分钟～1 小时）；窗口内重试拿回同一张凭证（同一 `credentialId`、同一明文、同一 `taskSigningKey`，响应带 `replayed: true`）。三道闸门：凭证一旦被成功轮询即清除密文；窗口到期由换发端点惰性清除；首次换发只认该 pairing 的 bootstrap token，轮换只认 `rotated_from` 指向的那一张，更早被淘汰的凭证拿不到当前凭证。管理员吊销同样清除密文。
+- **三端客户端接入换发**：新增 `server/internal/pairingclient` 收敛换发逻辑。Operator / Linux Connector / Host Connector 换发后持久化 `credentialToken`，并保留 bootstrap token 作为控制面回滚兜底；旧控制面返回 404/405 时继续用 bootstrap 轮询，不阻断滚动升级；主凭证遇 401/403 时用 bootstrap 回退一次（当前控制面下回退必然返回 `403 BOOTSTRAP_TOKEN_RETIRED`，不会掩盖管理员吊销）。Operator 侧 reconcile 所需密钥按「内存缓存 → 集群已有 Secret → 强制轮换换取」顺序找回。
 - **发布流水线补齐 Gitee 发行版**：`publish.yml` 在创建 GitHub Release 后直接推送 tag 并创建 Gitee 发行版（复用 `scripts/publish-gitee-release.sh`），不再依赖 `GITHUB_TOKEN` 创建 Release 时不会触发的 `release` 事件；Gitee 同步失败不阻塞生产部署。
 - **部署 workflow 修复模板注入**：`deploy.yml` / `publish.yml` 的版本号改为严格 `^vX.Y.Z$` 校验，并通过环境变量传给 shell，不再把 `workflow_dispatch` 输入插值进脚本正文。
 - **部署迁移改为单事务**：`scripts/deploy-compose.sh` 对每个迁移文件使用 `psql -1`，失败整体回滚（自带 `BEGIN/COMMIT` 的迁移文件保持原样执行）；`MIGRATION_MODE=auto` 读不到上一版本发布清单时**中止**而非静默回退全量重放，避免误触发 106 撤销全部会话。
@@ -21,11 +34,20 @@
 
 ### 升级注意
 
+- 本版本包含迁移 116 / 117 / 118（已登记在 `deploy/release/migrations.txt`）。117 / 118 只建表加列，**不改变现网行为**；未换发的 pairing 仍走 bootstrap token 轮询、`taskSigningKey` 照旧下发。
+- 换发只会在**客户端升级之后**发生：控制面升级并跑完迁移后，目标端升级到本版本客户端并重启才会首次换发。一旦某个 pairing 完成换发，其 bootstrap token 永久退役，旧客户端轮询会收到 `403 BOOTSTRAP_TOKEN_RETIRED`。发布顺序必须是「控制面 → 客户端」。
+- 回滚控制面到无换发端点的版本时，客户端靠保留的 bootstrap token 自动回退继续工作，但完整恢复需要重新配对。
+- Linux Helper 升级后必须重新执行 `install.sh`（或手动安装 `/etc/warden-linux/helper.pub`），否则 Helper 因缺公钥拒绝启动。
+- 吊销 Operator Credential 后目标端没有可用凭证确认删除清理，需由管理员走 `ForceArchiveConnector` 兜底。
 - 升级本版本前，若生产已开启 Remote MCP（`WARDEN_MCP_ENABLED=true`），必须确认 `WARDEN_PUBLIC_CONTROL_URL` 已配置，否则控制面会在启动时退出。
 - 部署脚本变更需重新安装到部署机（`sudo install -m 755 scripts/deploy-compose.sh /usr/local/bin/warden-deploy`），或依赖部署脚本自更新逻辑从新版本镜像获取。
 - 拓扑接口门槛提升后，非租户管理员的自动化调用会收到 403；如确需读取拓扑，请改用租户管理员身份。
 
-（暂无其他）
+### 已知限制
+
+- 轮换由客户端本地持久化的 `credentialExpiresAt` 驱动，不读取轮询响应里的 `credentialExpiresAt`；在服务端侧缩短某个凭证的 `expires_at` 不会触发目标端提前轮换。
+- 重放窗口默认 5 分钟：客户端崩溃后超过窗口才重启，凭证仍会丢失、只能重新配对。窗口只覆盖进程重启，不承担长期续期。
+- Nonce 去重仍是进程内实现，多副本部署前需要补跨实例去重。
 
 ## [0.4.4] - 2026-12-02
 
