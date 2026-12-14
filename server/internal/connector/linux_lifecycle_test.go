@@ -136,14 +136,23 @@ func TestLinuxLifecycleRejectsOutOfScopeAndInjectedNames(t *testing.T) {
 }
 
 func TestHelperRejectsLifecycleNameInjectionAndUnsupportedDockerOperations(t *testing.T) {
+	fixture := newHelperTestFixture(t, helperTestMachineID)
+	calls := stubHelperCommand(t, "")
+	// A deliberately permissive scope: these cases must be refused by input
+	// validation and the action allowlist, not by the scope check.
+	scope := fixture.sign(t, fixture.validScope(
+		[]string{"safe.service;reboot"}, []string{strings.Repeat("a", 64)}))
 	for _, request := range []HelperRequest{
-		{Action: "systemd.service.restart", Unit: "safe.service;reboot"},
-		{Action: "docker.container.restart", Container: "safe;docker rm all"},
-		{Action: "docker.container.exec", Container: "abc123"},
-		{Action: "docker.container.remove", Container: "abc123"},
+		{Action: "systemd.service.restart", Unit: "safe.service;reboot", Scope: scope},
+		{Action: "docker.container.restart", Container: "safe;docker rm all", Scope: scope},
+		{Action: "docker.container.exec", Container: "abc123", Scope: scope},
+		{Action: "docker.container.remove", Container: "abc123", Scope: scope},
 	} {
-		if _, err := executeHelperRequest(context.Background(), request); err == nil {
+		if _, err := executeHelperRequest(context.Background(), fixture.config, request); err == nil {
 			t.Fatalf("unsafe helper request was accepted: %#v", request)
 		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("helper executed a command for a rejected request: %v", *calls)
 	}
 }

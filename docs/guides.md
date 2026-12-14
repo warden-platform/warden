@@ -278,10 +278,11 @@ curl -fsSL https://<warden.example.com>/downloads/install-linux.sh \
 生产必须 HTTPS；仅可信私网临时用 HTTP 时需显式追加 `--allow-insecure-http`。安装脚本会：
 
 1. 下载 `warden-linux-connector` 与 `warden-linux-helper`（自动识别 amd64/arm64）、卸载脚本和 `SHA256SUMS`，校验通过才安装；
-2. 创建 `warden-linux` 系统用户与 `/var/lib/warden-linux` 状态目录；
-3. 把 `warden-linux` 加入 `systemd-journal` 组以读 journal；
-4. 注册并启动 `warden-linux-helper.service` 与 `warden-linux-connector.service`（`ProtectSystem=strict`、`NoNewPrivileges`、`PrivateTmp`）；
-5. 重复安装时先完整下载临时文件，再停服并原子替换，保留原配对状态。
+2. 从控制面下载主机授权验证公钥，固定为 root 只读的 `/etc/warden-linux/helper.pub`（控制面未配置 `WARDEN_LINUX_HELPER_SIGNING_KEY` 时安装会中止）；
+3. 创建 `warden-linux` 系统用户与 `/var/lib/warden-linux` 状态目录；
+4. 把 `warden-linux` 加入 `systemd-journal` 组以读 journal；
+5. 注册并启动 `warden-linux-helper.service` 与 `warden-linux-connector.service`（`ProtectSystem=strict`、`NoNewPrivileges`、`PrivateTmp`）；
+6. 重复安装时先完整下载临时文件，再停服并原子替换，保留原配对状态。
 
 #### 2. 配对
 

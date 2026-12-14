@@ -49,6 +49,15 @@ func (r *LinuxRunner) SetScope(services, containers []string) {
 
 func (r *LinuxRunner) SetServices(services []string) { r.SetScope(services, r.containerScope()) }
 
+// SetHelperScopeSource wires the control-plane signed scope manifest into the
+// privileged helper client, so every helper call carries the manifest the
+// helper itself verifies.
+func (r *LinuxRunner) SetHelperScopeSource(source func() *SignedHelperScope) {
+	if client, ok := r.helper.(*LinuxHelperClient); ok {
+		client.SetScopeSource(source)
+	}
+}
+
 func (r *LinuxRunner) containerScope() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

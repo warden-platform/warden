@@ -178,13 +178,17 @@ func (h *Handler) GetOperatorPairing(w http.ResponseWriter, r *http.Request) {
 	var encryptedKey []byte
 	var config map[string]any
 	var expiresAt time.Time
+	var connectorType string
+	var machineMetadata map[string]any
 	pairingID := r.PathValue("id")
 	token := bearerToken(r)
 	currentHash := hashBootstrapToken(token)
 	legacyHash := hashLegacyBootstrapToken(token)
-	err := h.pool.QueryRow(r.Context(), `SELECT status, connector_id, task_key_ciphertext, config, expires_at
+	err := h.pool.QueryRow(r.Context(), `SELECT status, connector_id, task_key_ciphertext, config, expires_at,
+		connector_type, machine_metadata
 		FROM cluster_pairings WHERE id=$1 AND bootstrap_token_hash IN ($2,$3)`,
-		pairingID, currentHash, legacyHash).Scan(&status, &connectorID, &encryptedKey, &config, &expiresAt)
+		pairingID, currentHash, legacyHash).Scan(&status, &connectorID, &encryptedKey, &config, &expiresAt,
+		&connectorType, &machineMetadata)
 	if err != nil {
 		jsonError(w, http.StatusUnauthorized, "INVALID_PAIRING_TOKEN", "配对凭证无效")
 		return
@@ -235,6 +239,21 @@ func (h *Handler) GetOperatorPairing(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(credentialRefs)
 		config["credentialRefs"] = credentialRefs
 		response["config"] = config
+		// Linux hosts enforce the allowlist inside the privileged helper, which
+		// only accepts a control-plane signed manifest. The Connector forwards
+		// it verbatim and cannot widen it.
+		if connectorType == "linux" {
+			machineID, _ := machineMetadata["machineId"].(string)
+			scope, scopeErr := h.signedHelperScope(*connectorID, machineID,
+				stringSliceFromScope(config, "allowedServices"), stringSliceFromScope(config, "allowedContainers"))
+			if scopeErr != nil {
+				jsonError(w, http.StatusInternalServerError, "HELPER_SCOPE_SIGNING_FAILED", "签发主机授权范围失败")
+				return
+			}
+			if scope != nil {
+				response["helperScope"] = scope
+			}
+		}
 	}
 	jsonResp(w, http.StatusOK, response)
 }

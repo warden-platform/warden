@@ -45,6 +45,20 @@ func (h *Handler) DownloadLinuxHelper(w http.ResponseWriter, r *http.Request) {
 	downloadLinuxBinary(w, r, "warden-linux-helper")
 }
 
+// DownloadLinuxHelperPublicKey serves the Ed25519 key the privileged helper
+// uses to verify control-plane signed scope manifests. install.sh pins it into
+// a root-owned file the Connector cannot rewrite.
+func (h *Handler) DownloadLinuxHelperPublicKey(w http.ResponseWriter, _ *http.Request) {
+	key := h.helperPublicKey()
+	if key == "" {
+		jsonError(w, http.StatusNotFound, "HELPER_SIGNING_KEY_NOT_CONFIGURED", "控制面尚未配置主机授权签名密钥")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(key + "\n"))
+}
+
 func (h *Handler) DownloadHostConnector(w http.ResponseWriter, r *http.Request) {
 	platform, arch := r.PathValue("platform"), r.PathValue("arch")
 	if platform != "windows" && platform != "macos" || (arch != "amd64" && arch != "arm64") || (platform == "windows" && arch != "amd64") {

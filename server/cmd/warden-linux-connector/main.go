@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,6 +32,10 @@ type state struct {
 	SigningKey     string   `json:"signingKey"`
 	Services       []string `json:"services"`
 	Containers     []string `json:"containers"`
+	// HelperScope is the control-plane signed manifest the privileged helper
+	// verifies. It is persisted so a restart does not briefly fall back to an
+	// unsigned scope; the helper rejects it once it expires.
+	HelperScope *connector.SignedHelperScope `json:"helperScope,omitempty"`
 }
 
 func main() {
@@ -52,6 +57,8 @@ func main() {
 		log.Fatal("invalid task signing key in state")
 	}
 	linuxRunner := connector.NewLinuxRunner(hostname, machineID, current.Services, current.Containers...)
+	scopeHolder := &helperScopeHolder{scope: current.HelperScope}
+	linuxRunner.SetHelperScopeSource(scopeHolder.get)
 	runner := connector.NewMultiRunner(linuxRunner, "linux_host", "systemd_service", "docker_container")
 	capabilities := []string{domain.ChangeSafetyCapability, "linux.host.info@v1", "linux.process.list@v1", "linux.disk.usage@v1",
 		"systemd.service.status@v1", "systemd.service.logs@v1", "systemd.service.start@v1", "systemd.service.stop@v1", "systemd.service.restart@v1",
@@ -65,7 +72,7 @@ func main() {
 	capabilities = append(capabilities, "provider.write@v1")
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go monitorPairing(runCtx, cancel, controlURL, statePath, current, linuxRunner)
+	go monitorPairing(runCtx, cancel, controlURL, statePath, current, linuxRunner, scopeHolder)
 	runtime := connector.NewTypedRuntime(controlURL, current.Name, current.Environment, version, "linux", key,
 		capabilities, runner)
 	// Integrations (e.g. Jenkins) are pulled from the control plane and
@@ -77,8 +84,28 @@ func main() {
 	}
 }
 
+// helperScopeHolder publishes the latest signed manifest to the helper client.
+// The helper re-verifies it on every call, so this holder only needs to hand
+// over the freshest bytes.
+type helperScopeHolder struct {
+	mu    sync.RWMutex
+	scope *connector.SignedHelperScope
+}
+
+func (h *helperScopeHolder) get() *connector.SignedHelperScope {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.scope
+}
+
+func (h *helperScopeHolder) set(scope *connector.SignedHelperScope) {
+	h.mu.Lock()
+	h.scope = scope
+	h.mu.Unlock()
+}
+
 func monitorPairing(ctx context.Context, cancel context.CancelFunc, controlURL, statePath string, current *state,
-	linuxRunner *connector.LinuxRunner) {
+	linuxRunner *connector.LinuxRunner, scopeHolder *helperScopeHolder) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -87,8 +114,9 @@ func monitorPairing(ctx context.Context, cancel context.CancelFunc, controlURL, 
 			return
 		case <-ticker.C:
 			var response struct {
-				Status string         `json:"status"`
-				Config map[string]any `json:"config"`
+				Status      string                       `json:"status"`
+				Config      map[string]any               `json:"config"`
+				HelperScope *connector.SignedHelperScope `json:"helperScope"`
 			}
 			if request(ctx, http.MethodGet, controlURL+"/api/v1/operator/pairings/"+current.PairingID,
 				current.BootstrapToken, nil, &response) != nil {
@@ -97,7 +125,13 @@ func monitorPairing(ctx context.Context, cancel context.CancelFunc, controlURL, 
 			if response.Status != "DELETE_REQUESTED" {
 				services := stringSlice(response.Config["allowedServices"])
 				containers := stringSlice(response.Config["allowedContainers"])
-				if !sameStrings(current.Services, services) || !sameStrings(current.Containers, containers) {
+				changed := !sameStrings(current.Services, services) || !sameStrings(current.Containers, containers)
+				if response.HelperScope != nil && !sameScope(current.HelperScope, response.HelperScope) {
+					current.HelperScope = response.HelperScope
+					scopeHolder.set(response.HelperScope)
+					changed = true
+				}
+				if changed {
 					current.Services = services
 					current.Containers = containers
 					linuxRunner.SetScope(services, containers)
@@ -117,6 +151,13 @@ func monitorPairing(ctx context.Context, cancel context.CancelFunc, controlURL, 
 			return
 		}
 	}
+}
+
+func sameScope(left, right *connector.SignedHelperScope) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Payload == right.Payload && left.Signature == right.Signature
 }
 
 func sameStrings(left, right []string) bool {
@@ -164,10 +205,11 @@ func pair(ctx context.Context, controlURL, statePath string) (*state, error) {
 			return nil, ctx.Err()
 		case <-ticker.C:
 			var status struct {
-				Status         string         `json:"status"`
-				ConnectorID    string         `json:"connectorId"`
-				TaskSigningKey string         `json:"taskSigningKey"`
-				Config         map[string]any `json:"config"`
+				Status         string                       `json:"status"`
+				ConnectorID    string                       `json:"connectorId"`
+				TaskSigningKey string                       `json:"taskSigningKey"`
+				Config         map[string]any               `json:"config"`
+				HelperScope    *connector.SignedHelperScope `json:"helperScope"`
 			}
 			if err := request(ctx, http.MethodGet, controlURL+"/api/v1/operator/pairings/"+created.PairingID, created.BootstrapToken, nil, &status); err != nil {
 				continue
@@ -184,7 +226,8 @@ func pair(ctx context.Context, controlURL, statePath string) (*state, error) {
 			selectedContainers := stringSlice(status.Config["allowedContainers"])
 			current := &state{PairingID: created.PairingID, BootstrapToken: created.BootstrapToken,
 				ConnectorID: status.ConnectorID, Name: name, Environment: environment,
-				SigningKey: status.TaskSigningKey, Services: selected, Containers: selectedContainers}
+				SigningKey: status.TaskSigningKey, Services: selected, Containers: selectedContainers,
+				HelperScope: status.HelperScope}
 			if err := saveState(statePath, current); err != nil {
 				return nil, err
 			}

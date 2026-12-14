@@ -67,6 +67,18 @@ curl -fsSL "${CONTROL_URL%/}/downloads/warden-linux-connector-linux/${ARCH}" -o 
 curl -fsSL "${CONTROL_URL%/}/downloads/warden-linux-helper-linux/${ARCH}" -o "$HELPER_TMP"
 curl -fsSL "${CONTROL_URL%/}/downloads/uninstall-linux.sh" -o "$UNINSTALL_TMP"
 curl -fsSL "${CONTROL_URL%/}/downloads/SHA256SUMS" -o "$INSTALL_TMP/SHA256SUMS"
+# The privileged helper only accepts control-plane signed scope manifests, so
+# the verification key must be pinned before the helper is started. It is
+# written root-owned into a directory the Connector cannot write to.
+if ! curl -fsSL "${CONTROL_URL%/}/downloads/linux-helper-public-key" -o "$INSTALL_TMP/helper.pub"; then
+  echo "control plane does not publish a helper signing public key; configure WARDEN_LINUX_HELPER_SIGNING_KEY first" >&2
+  exit 1
+fi
+HELPER_KEY_LEN=$(tr -d '[:space:]' <"$INSTALL_TMP/helper.pub" | wc -c | tr -d ' ')
+if [[ "$HELPER_KEY_LEN" -lt 43 ]]; then
+  echo "helper signing public key looks truncated" >&2
+  exit 1
+fi
 grep -E "  (warden-linux-connector-linux-${ARCH}|warden-linux-helper-linux-${ARCH}|uninstall-linux.sh)$" \
   "$INSTALL_TMP/SHA256SUMS" >"$INSTALL_TMP/SHA256SUMS.selected"
 if [[ "$(wc -l <"$INSTALL_TMP/SHA256SUMS.selected" | tr -d ' ')" != "3" ]]; then
@@ -83,6 +95,7 @@ mv -f "$HELPER_TMP" /usr/local/bin/warden-linux-helper
 mv -f "$UNINSTALL_TMP" /usr/local/sbin/warden-linux-uninstall
 chown -R warden-linux:warden-linux /var/lib/warden-linux
 chown root:warden-linux /etc/warden-linux/credentials
+install -o root -g root -m 0644 "$INSTALL_TMP/helper.pub" /etc/warden-linux/helper.pub
 if getent group systemd-journal >/dev/null 2>&1; then
   usermod -a -G systemd-journal warden-linux
 fi
@@ -98,6 +111,8 @@ User=root
 Group=warden-linux
 RuntimeDirectory=warden-linux
 RuntimeDirectoryMode=0750
+Environment=WARDEN_LINUX_HELPER_PUBLIC_KEY_FILE=/etc/warden-linux/helper.pub
+Environment=WARDEN_LINUX_HELPER_ALLOWED_USER=warden-linux
 ExecStart=/usr/local/bin/warden-linux-helper
 Restart=on-failure
 RestartSec=5s
