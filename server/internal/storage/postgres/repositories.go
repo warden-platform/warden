@@ -444,7 +444,13 @@ func (r *ResourceRepo) ActiveDatabaseTableExternalIDs(ctx context.Context, integ
 // route/cloud tag > namespace > integration > connector (native resources
 // only) > default. Integration-backed resources never inherit the channel.
 func (r *ResourceRepo) EffectiveProjectID(ctx context.Context, resourceID string) (string, error) {
-	tenantID := repositoryTenant(ctx)
+	return effectiveProjectIDWith(ctx, r.pool, repositoryTenant(ctx), resourceID)
+}
+
+// effectiveProjectIDWith 是 EffectiveProjectID 的可注入版本：查询既可以走连接池，
+// 也可以走事务。资源范围变更的撤销级联需要在同一事务里读取变更后的解析结果，
+// 否则会读到未提交的中间态。
+func effectiveProjectIDWith(ctx context.Context, q queryer, tenantID, resourceID string) (string, error) {
 	query := `SELECT COALESCE(op.id::text, rr.project_id::text, tp.id::text, rp.id::text,
 		ip.id::text, cp.id::text, dp.id::text, '')
 		FROM resources res LEFT JOIN connectors c ON c.id=res.connector_id
@@ -472,8 +478,8 @@ func (r *ResourceRepo) EffectiveProjectID(ctx context.Context, resourceID string
 		LEFT JOIN projects dp ON dp.is_default AND dp.tenant_id=$2
 		WHERE res.id=$1 AND res.tenant_id=$2`
 	var projectID string
-	err := r.pool.QueryRow(ctx, query, resourceID, tenantID).Scan(&projectID)
-	if err == pgx.ErrNoRows {
+	err := q.QueryRow(ctx, query, resourceID, tenantID).Scan(&projectID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	return projectID, err
@@ -3127,20 +3133,54 @@ func (r *IntegrationRepo) Create(ctx context.Context, ig *domain.Integration) er
 		ig.CredentialRef, ig.ProjectID, ig.Environment, ig.Scope, ig.Status, tenantID).Scan(&ig.ID, &ig.CreatedAt, &ig.UpdatedAt)
 }
 
+// Update 写入 Integration，并在状态由 ACTIVE 转为非 ACTIVE 时撤销其下资源上
+// 尚未兑现的授权。
+//
+// 禁用 Integration 之前只改一行状态，已排队或待审批的任务仍带着旧的授权依据
+// 继续流转。派发时刻的校验能拦住后续派发，但状态本身不会收敛，任务会静静躺在
+// 队列里直到 TTL 过期。这里补上与"停用 principal"一致的收敛语义。
+//
+// 只在 ACTIVE → 非 ACTIVE 的转换上触发：已经是 DISABLED/FAILED 时重复调用不会
+// 再撤销一次；由非 ACTIVE 恢复为 ACTIVE 属于授权恢复，不应撤销任何东西。
 func (r *IntegrationRepo) Update(ctx context.Context, ig *domain.Integration) error {
-	command, err := r.pool.Exec(ctx, `UPDATE integrations
+	tenantID := repositoryTenant(ctx)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	// 先锁住当前行并读出原状态，避免并发下把"恢复"误判成"禁用"。
+	var previous domain.IntegrationStatus
+	if err := tx.QueryRow(ctx, `SELECT status FROM integrations WHERE id=$1 AND connector_id=$2 AND tenant_id=$3 FOR UPDATE`,
+		ig.ID, ig.ConnectorID, tenantID).Scan(&previous); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("integration %s not found", ig.ID)
+		}
+		return err
+	}
+
+	command, err := tx.Exec(ctx, `UPDATE integrations
 		SET name=$3, endpoint=$4, username=nullif($5,''), credential_ref=$6, project_id=nullif($7,'')::uuid,
 			environment=nullif($8,''), scope=$9, status=$10, updated_at=now()
 		WHERE id=$1 AND connector_id=$2 AND tenant_id=$11`,
 		ig.ID, ig.ConnectorID, ig.Name, ig.Endpoint, ig.Username,
-		ig.CredentialRef, ig.ProjectID, ig.Environment, ig.Scope, ig.Status, repositoryTenant(ctx))
+		ig.CredentialRef, ig.ProjectID, ig.Environment, ig.Scope, ig.Status, tenantID)
 	if err != nil {
 		return err
 	}
 	if command.RowsAffected() != 1 {
 		return fmt.Errorf("integration %s not found", ig.ID)
 	}
-	return nil
+
+	if previous == domain.IntegrationActive && ig.Status != domain.IntegrationActive {
+		if _, err := revokeAuthorizations(ctx, tx, tenantID,
+			"INTEGRATION_DISABLED", "Integration 已被禁用",
+			integrationRevocationPredicates, ig.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *IntegrationRepo) UpdateStatus(ctx context.Context, id string, status domain.IntegrationStatus, lastError string) error {
