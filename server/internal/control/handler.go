@@ -312,6 +312,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/operator/pairings/{id}", h.GetOperatorPairing)
 	mux.HandleFunc("POST /api/v1/operator/pairings/{id}/ready", h.MarkOperatorPairingReady)
 	mux.HandleFunc("POST /api/v1/operator/pairings/{id}/deleted", h.MarkOperatorPairingDeleted)
+	// 换发端点与轮询端点同属「凭 pairing token 认证」的公开面：bootstrap token
+	// 只能换发一次，之后必须出示 ACTIVE 的 Operator Credential。
+	mux.HandleFunc("POST /api/v1/operator/pairings/{id}/credentials", h.ExchangeOperatorCredential)
+	mux.HandleFunc("GET /api/v1/operator/pairings/{id}/credentials", h.ListOperatorCredentials)
 	mux.HandleFunc("POST /api/v1/linux/pairings", h.CreateLinuxPairing)
 	mux.HandleFunc("POST /api/v1/host/pairings", h.CreateHostPairing)
 
@@ -405,6 +409,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	protected.HandleFunc("POST /api/v1/host/pairings/options", RequireTenantAdmin(h.GetHostPairingOptions))
 	protected.HandleFunc("POST /api/v1/host/pairings/confirm", RequireTenantAdmin(h.ConfirmHostPairing))
 	protected.HandleFunc("DELETE /api/v1/connectors/{id}", RequireTenantAdmin(h.DeleteConnector))
+	protected.HandleFunc("DELETE /api/v1/connectors/{id}/operator-credentials/{credentialId}", RequireTenantAdmin(h.RevokeOperatorCredential))
 	protected.HandleFunc("POST /api/v1/connectors/{id}/archive", RequireTenantAdmin(h.ArchiveConnector))
 	protected.HandleFunc("POST /api/v1/connectors/{id}/force-archive", RequireTenantAdmin(h.ForceArchiveConnector))
 	protected.HandleFunc("POST /api/v1/connectors/{id}/check", RequireTenantAdmin(h.CheckConnector))

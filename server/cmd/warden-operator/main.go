@@ -23,6 +23,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+
+	"gitee.com/warden-platform/warden/server/internal/pairingclient"
 )
 
 type operator struct {
@@ -40,6 +42,29 @@ type pairingBootstrap struct {
 	Code           string    `json:"code"`
 	BootstrapToken string    `json:"bootstrapToken"`
 	ExpiresAt      time.Time `json:"expiresAt"`
+	// Operator Credential：换发成功后 bootstrap token 被控制面永久退役，轮询只认
+	// 这张凭证。BootstrapToken 仍然保留在 Secret 里，只用于控制面被回滚到不认识
+	// Operator Credential 的版本时回退——那种版本只认 bootstrap token。
+	CredentialToken     string    `json:"credentialToken"`
+	CredentialIssuedAt  time.Time `json:"credentialIssuedAt"`
+	CredentialExpiresAt time.Time `json:"credentialExpiresAt"`
+}
+
+func (b pairingBootstrap) credential() pairingclient.Credential {
+	return pairingclient.Credential{Token: b.CredentialToken, IssuedAt: b.CredentialIssuedAt, ExpiresAt: b.CredentialExpiresAt}
+}
+
+func (b pairingBootstrap) tokens() pairingclient.Tokens {
+	return pairingclient.Tokens{Credential: b.CredentialToken, Bootstrap: b.BootstrapToken}
+}
+
+// pollToken 返回换发端点使用的 token：换发后是 Operator Credential，兼容期
+// （控制面还没有换发端点）回落到 bootstrap token。
+func (b pairingBootstrap) pollToken() string {
+	if b.CredentialToken != "" {
+		return b.CredentialToken
+	}
+	return b.BootstrapToken
 }
 
 type pairingStatus struct {
@@ -103,14 +128,25 @@ func (o *operator) run(ctx context.Context) error {
 	} else {
 		log.Printf("resuming Warden pairing %s", bootstrap.PairingID)
 	}
+	unsupported := false
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(3 * time.Second):
 			var status pairingStatus
-			if err := o.get(ctx, "/api/v1/operator/pairings/"+bootstrap.PairingID, bootstrap.BootstrapToken, &status); err != nil {
-				log.Printf("pairing status: %v", err)
+			_, err := bootstrap.tokens().Attempt(func(token string) error {
+				return o.get(ctx, "/api/v1/operator/pairings/"+bootstrap.PairingID, token, &status)
+			})
+			if err != nil {
+				// bootstrap 已退役而本地没有凭证：换发响应很可能在写 Secret 前丢失。
+				// 控制面的重放窗口内还能把同一张凭证取回来，窗口外只能重新配对。
+				if statusErr, ok := pairingclient.AsStatusError(err); ok && statusErr.Retired() && bootstrap.CredentialToken == "" {
+					if _, exchangeErr := o.exchangeCredential(ctx, &bootstrap, &unsupported); exchangeErr == nil {
+						continue
+					}
+				}
+				logPairingAuthFailure("pairing status", err)
 				continue
 			}
 			switch status.Status {
@@ -127,12 +163,76 @@ func (o *operator) run(ctx context.Context) error {
 				log.Printf("Warden pairing code: %s (expires %s)", bootstrap.Code, bootstrap.ExpiresAt.Format(time.RFC3339))
 				continue
 			case "CONFIRMED", "READY", "DELETE_REQUESTED":
-				return o.reconcileLoop(ctx, bootstrap, status, audience)
+				// 首次换发：此后 bootstrap token 永久退役，轮询只认 Operator Credential。
+				if _, err := o.ensureCredential(ctx, &bootstrap, &unsupported); err != nil {
+					logPairingAuthFailure("operator credential", err)
+				}
+				return o.reconcileLoop(ctx, bootstrap, status, audience, &unsupported)
 			default:
 				return fmt.Errorf("unexpected pairing status %q", status.Status)
 			}
 		}
 	}
+}
+
+// logPairingAuthFailure 对鉴权类失败做节流。凭证被吊销或过期后只能由管理员重新
+// 配对，日志必须说清楚这一点，而不是刷一条无意义的 HTTP 错误。
+func logPairingAuthFailure(what string, err error) {
+	statusErr, ok := pairingclient.AsStatusError(err)
+	if !ok {
+		log.Printf("%s: %v", what, err)
+		return
+	}
+	if statusErr.Unauthorized() || statusErr.Retired() {
+		log.Printf("%s: %v; the pairing credential is no longer usable — re-pair this cluster from the Warden console", what, err)
+		return
+	}
+	log.Printf("%s: %v", what, err)
+}
+
+// ensureCredential 首次换发或按需轮换。unsupported 记录控制面是否还没有换发端点：
+// 滚动升级期间新 Operator 连旧控制面会拿到 404/405，此时继续用 bootstrap token。
+func (o *operator) ensureCredential(ctx context.Context, bootstrap *pairingBootstrap, unsupported *bool) (*pairingclient.ExchangeResult, error) {
+	if *unsupported || !pairingclient.NeedsRotation(bootstrap.credential(), time.Now()) {
+		return nil, nil
+	}
+	return o.exchangeCredential(ctx, bootstrap, unsupported)
+}
+
+func (o *operator) exchangeCredential(ctx context.Context, bootstrap *pairingBootstrap, unsupported *bool) (*pairingclient.ExchangeResult, error) {
+	result, err := pairingclient.Exchange(ctx, o.http, o.controlURL, bootstrap.PairingID, bootstrap.pollToken())
+	if err != nil {
+		if statusErr, ok := pairingclient.AsStatusError(err); ok && statusErr.Unsupported() {
+			*unsupported = true
+			log.Printf("control plane has no Operator Credential endpoint; continuing with the bootstrap token")
+			return nil, nil
+		}
+		return nil, err
+	}
+	bootstrap.CredentialToken = result.CredentialToken
+	bootstrap.CredentialIssuedAt = result.IssuedAt
+	bootstrap.CredentialExpiresAt = result.ExpiresAt
+	if err := o.persistPairingState(ctx, *bootstrap); err != nil {
+		// 控制面已经退役 bootstrap token，凭证没落盘等于丢失：Pod 重启后只能重新配对。
+		return nil, fmt.Errorf("persist operator credential: %w", err)
+	}
+	log.Printf("operator credential %s issued, expires %s", result.TokenPrefix, result.ExpiresAt.Format(time.RFC3339))
+	return result, nil
+}
+
+func (o *operator) persistPairingState(ctx context.Context, bootstrap pairingBootstrap) error {
+	state := map[string][]byte{
+		"pairingId": []byte(bootstrap.PairingID), "bootstrapToken": []byte(bootstrap.BootstrapToken),
+		"code": []byte(bootstrap.Code), "expiresAt": []byte(bootstrap.ExpiresAt.Format(time.RFC3339Nano)),
+		"credentialToken": []byte(bootstrap.CredentialToken),
+	}
+	if !bootstrap.CredentialIssuedAt.IsZero() {
+		state["credentialIssuedAt"] = []byte(bootstrap.CredentialIssuedAt.Format(time.RFC3339Nano))
+	}
+	if !bootstrap.CredentialExpiresAt.IsZero() {
+		state["credentialExpiresAt"] = []byte(bootstrap.CredentialExpiresAt.Format(time.RFC3339Nano))
+	}
+	return upsertSecret(ctx, o.client, o.namespace, "warden-operator-state", state)
 }
 
 func tokenAudienceForVersion(gitVersion string) string {
@@ -152,10 +252,17 @@ func resolvedTokenAudience(configured, fallback string) string {
 
 func (o *operator) loadOrCreatePairing(ctx context.Context, clusterUID, clusterVersion, audience string, namespaces []string) (pairingBootstrap, bool, error) {
 	secret, err := o.client.CoreV1().Secrets(o.namespace).Get(ctx, "warden-operator-state", metav1.GetOptions{})
-	if err == nil && len(secret.Data["pairingId"]) > 0 && len(secret.Data["bootstrapToken"]) > 0 {
-		bootstrap := pairingBootstrap{PairingID: string(secret.Data["pairingId"]), BootstrapToken: string(secret.Data["bootstrapToken"]), Code: string(secret.Data["code"])}
+	if err == nil && len(secret.Data["pairingId"]) > 0 && (len(secret.Data["bootstrapToken"]) > 0 || len(secret.Data["credentialToken"]) > 0) {
+		bootstrap := pairingBootstrap{PairingID: string(secret.Data["pairingId"]), BootstrapToken: string(secret.Data["bootstrapToken"]),
+			Code: string(secret.Data["code"]), CredentialToken: string(secret.Data["credentialToken"])}
 		if value := string(secret.Data["expiresAt"]); value != "" {
 			bootstrap.ExpiresAt, _ = time.Parse(time.RFC3339Nano, value)
+		}
+		if value := string(secret.Data["credentialIssuedAt"]); value != "" {
+			bootstrap.CredentialIssuedAt, _ = time.Parse(time.RFC3339Nano, value)
+		}
+		if value := string(secret.Data["credentialExpiresAt"]); value != "" {
+			bootstrap.CredentialExpiresAt, _ = time.Parse(time.RFC3339Nano, value)
 		}
 		return bootstrap, false, nil
 	}
@@ -171,50 +278,106 @@ func (o *operator) loadOrCreatePairing(ctx context.Context, clusterUID, clusterV
 	if err != nil {
 		return pairingBootstrap{}, false, fmt.Errorf("create pairing: %w", err)
 	}
-	state := map[string][]byte{"pairingId": []byte(bootstrap.PairingID), "bootstrapToken": []byte(bootstrap.BootstrapToken), "code": []byte(bootstrap.Code), "expiresAt": []byte(bootstrap.ExpiresAt.Format(time.RFC3339Nano))}
-	if err := upsertSecret(ctx, o.client, o.namespace, "warden-operator-state", state); err != nil {
+	if err := o.persistPairingState(ctx, bootstrap); err != nil {
 		return pairingBootstrap{}, false, fmt.Errorf("persist pairing state: %w", err)
 	}
 	return bootstrap, true, nil
 }
 
-func (o *operator) reconcileLoop(ctx context.Context, bootstrap pairingBootstrap, status pairingStatus, audience string) error {
+func (o *operator) reconcileLoop(ctx context.Context, bootstrap pairingBootstrap, status pairingStatus, audience string, unsupported *bool) error {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	readyReported := status.Status == "READY"
+	// 换发后轮询不再下发 taskSigningKey：优先用内存缓存，其次读集群里已存在的
+	// Secret，最后强制轮换一次凭证换取密钥。
+	taskSigningKey := status.TaskSigningKey
+	fallbackLogged := false
+	path := "/api/v1/operator/pairings/" + bootstrap.PairingID
 	for {
-		if err := o.get(ctx, "/api/v1/operator/pairings/"+bootstrap.PairingID, bootstrap.BootstrapToken, &status); err != nil {
-			log.Printf("pairing status: %v", err)
-		} else if status.Status == "DELETE_REQUESTED" {
+		if _, err := o.ensureCredential(ctx, &bootstrap, unsupported); err != nil {
+			logPairingAuthFailure("rotate operator credential", err)
+		}
+		var polled pairingStatus
+		usedFallback, err := bootstrap.tokens().Attempt(func(token string) error {
+			return o.get(ctx, path, token, &polled)
+		})
+		if err != nil {
+			logPairingAuthFailure("pairing status", err)
+		} else {
+			if usedFallback && !fallbackLogged {
+				fallbackLogged = true
+				log.Printf("control plane rejected the Operator Credential but accepted the bootstrap token; it looks rolled back")
+			}
+			status = polled
+			if status.TaskSigningKey != "" {
+				taskSigningKey = status.TaskSigningKey
+			}
+		}
+		switch status.Status {
+		case "DELETE_REQUESTED":
 			if err := o.cleanup(ctx, status); err != nil {
 				log.Printf("cleanup connector: %v", err)
-			} else if err := o.post(ctx, "/api/v1/operator/pairings/"+bootstrap.PairingID+"/deleted", bootstrap.BootstrapToken, nil, nil); err != nil {
+			} else if _, err := bootstrap.tokens().Attempt(func(token string) error {
+				return o.post(ctx, path+"/deleted", token, nil, nil)
+			}); err != nil {
 				log.Printf("mark pairing deleted: %v", err)
 			} else {
 				log.Printf("connector %s removed", status.ConnectorID)
 				status.Status = "DELETED"
 			}
-			goto wait
-		} else if status.Status == "DELETED" {
-			goto wait
-		}
-		if err := o.reconcile(ctx, status, audience); err != nil {
-			log.Printf("reconcile connector: %v", err)
-		} else if !readyReported {
-			if err := o.post(ctx, "/api/v1/operator/pairings/"+bootstrap.PairingID+"/ready", bootstrap.BootstrapToken, nil, nil); err != nil {
-				log.Printf("mark pairing ready: %v", err)
-			} else {
-				readyReported = true
-				log.Printf("cluster paired; connector %s installed", status.ConnectorID)
+		case "DELETED":
+			// 等待控制面把配对归档，不再 reconcile。
+		default:
+			if taskSigningKey == "" {
+				resolved, err := o.resolveTaskSigningKey(ctx, &bootstrap, status, unsupported)
+				if err != nil {
+					log.Printf("resolve connector task key: %v", err)
+				} else {
+					taskSigningKey = resolved
+				}
+			}
+			status.TaskSigningKey = taskSigningKey
+			if err := o.reconcile(ctx, status, audience); err != nil {
+				log.Printf("reconcile connector: %v", err)
+			} else if !readyReported {
+				if _, err := bootstrap.tokens().Attempt(func(token string) error {
+					return o.post(ctx, path+"/ready", token, nil, nil)
+				}); err != nil {
+					log.Printf("mark pairing ready: %v", err)
+				} else {
+					readyReported = true
+					log.Printf("cluster paired; connector %s installed", status.ConnectorID)
+				}
 			}
 		}
-	wait:
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
 		}
 	}
+}
+
+// resolveTaskSigningKey 在轮询不再下发密钥时找回 Connector 任务签名密钥。
+func (o *operator) resolveTaskSigningKey(ctx context.Context, bootstrap *pairingBootstrap, status pairingStatus, unsupported *bool) (string, error) {
+	if len(status.ConnectorID) >= 8 {
+		secret, err := o.client.CoreV1().Secrets(o.namespace).Get(ctx, "warden-task-signing-"+status.ConnectorID[:8], metav1.GetOptions{})
+		if err == nil && len(secret.Data["key"]) > 0 {
+			return base64.RawStdEncoding.EncodeToString(secret.Data["key"]), nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return "", err
+		}
+	}
+	// 集群里也没有：强制轮换一次凭证，换发响应会重新下发密钥。
+	result, err := o.exchangeCredential(ctx, bootstrap, unsupported)
+	if err != nil {
+		return "", err
+	}
+	if result == nil || result.TaskSigningKey == "" {
+		return "", fmt.Errorf("task signing key unavailable")
+	}
+	return result.TaskSigningKey, nil
 }
 
 func (o *operator) cleanup(ctx context.Context, pairing pairingStatus) error {
@@ -403,7 +566,7 @@ func (o *operator) do(req *http.Request, output any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("control returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return pairingclient.NewStatusError(resp.StatusCode, body)
 	}
 	if output != nil {
 		return json.NewDecoder(resp.Body).Decode(output)

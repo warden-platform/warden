@@ -22,6 +22,7 @@ import (
 
 	"gitee.com/warden-platform/warden/server/internal/connector"
 	"gitee.com/warden-platform/warden/server/internal/domain"
+	"gitee.com/warden-platform/warden/server/internal/pairingclient"
 )
 
 var version = "0.1.0"
@@ -33,6 +34,50 @@ type state struct {
 	Environment     string   `json:"environment"`
 	SigningKey      string   `json:"signingKey"`
 	AllowedCommands []string `json:"allowedCommands"`
+	// Operator Credential：换发成功后 bootstrap token 被控制面永久退役。
+	// Host Connector 配对完成后不再轮询配对端点，凭证只用于后续可能的清理确认，
+	// 但仍然必须换发——否则这张长期静态 bootstrap token 会一直有效。
+	// BootstrapToken 保留在磁盘上，只用于控制面被回滚时的回退。
+	CredentialToken     string    `json:"credentialToken,omitempty"`
+	CredentialIssuedAt  time.Time `json:"credentialIssuedAt,omitempty"`
+	CredentialExpiresAt time.Time `json:"credentialExpiresAt,omitempty"`
+}
+
+func (s *state) credential() pairingclient.Credential {
+	return pairingclient.Credential{Token: s.CredentialToken, IssuedAt: s.CredentialIssuedAt, ExpiresAt: s.CredentialExpiresAt}
+}
+
+func (s *state) tokens() pairingclient.Tokens {
+	return pairingclient.Tokens{Credential: s.CredentialToken, Bootstrap: s.BootstrapToken}
+}
+
+// ensureCredential 首次换发 Operator Credential 并落盘。控制面还没有换发端点时
+// （滚动升级）停留在 bootstrap token 兼容期。
+func ensureCredential(ctx context.Context, controlURL, statePath string, current *state, unsupported *bool) error {
+	if *unsupported || !pairingclient.NeedsRotation(current.credential(), time.Now()) {
+		return nil
+	}
+	result, err := pairingclient.Exchange(ctx, nil, controlURL, current.PairingID, current.tokens().Primary())
+	if err != nil {
+		if statusErr, ok := pairingclient.AsStatusError(err); ok && statusErr.Unsupported() {
+			*unsupported = true
+			log.Printf("control plane has no Operator Credential endpoint; continuing with the bootstrap token")
+			return nil
+		}
+		return err
+	}
+	current.CredentialToken = result.CredentialToken
+	current.CredentialIssuedAt = result.IssuedAt
+	current.CredentialExpiresAt = result.ExpiresAt
+	if result.TaskSigningKey != "" {
+		current.SigningKey = result.TaskSigningKey
+	}
+	if err := saveState(statePath, current); err != nil {
+		// 控制面已经退役 bootstrap token，凭证没落盘等于丢失：重启后只能重新配对。
+		return fmt.Errorf("persist operator credential: %w", err)
+	}
+	log.Printf("operator credential %s issued, expires %s", result.TokenPrefix, result.ExpiresAt.Format(time.RFC3339))
+	return nil
 }
 
 func main() {
@@ -49,6 +94,12 @@ func main() {
 	}
 	if err != nil {
 		log.Fatal(err)
+	}
+	// 升级路径：旧版本留下的 state 只有 bootstrap token，启动时补做一次换发。
+	// 必须早于签名密钥解码——换发响应是换发后唯一一次下发 taskSigningKey 的地方。
+	unsupported := false
+	if err := ensureCredential(ctx, controlURL, statePath, current, &unsupported); err != nil {
+		log.Printf("operator credential: %v", err)
 	}
 	key, err := base64.RawStdEncoding.DecodeString(current.SigningKey)
 	if err != nil || len(key) < 32 {
@@ -111,6 +162,11 @@ func pair(ctx context.Context, controlURL, statePath string) (*state, error) {
 			current := &state{PairingID: created.PairingID, BootstrapToken: created.BootstrapToken, Name: name, Environment: environment, SigningKey: status.TaskSigningKey, AllowedCommands: stringSlice(status.Config["allowedCommands"])}
 			if err := saveState(statePath, current); err != nil {
 				return nil, err
+			}
+			// 换发失败不阻断启动：state 已落盘，下次启动会重试。
+			unsupported := false
+			if err := ensureCredential(ctx, controlURL, statePath, current, &unsupported); err != nil {
+				log.Printf("operator credential: %v", err)
 			}
 			return current, nil
 		}
@@ -183,7 +239,7 @@ func request(ctx context.Context, method, target, token string, input, output an
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("control plane returned %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return pairingclient.NewStatusError(resp.StatusCode, data)
 	}
 	if output != nil {
 		return json.NewDecoder(resp.Body).Decode(output)
