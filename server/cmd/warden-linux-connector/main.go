@@ -19,6 +19,7 @@ import (
 
 	"gitee.com/warden-platform/warden/server/internal/connector"
 	"gitee.com/warden-platform/warden/server/internal/domain"
+	"gitee.com/warden-platform/warden/server/internal/pairingclient"
 )
 
 var version = "0.2.9"
@@ -32,10 +33,78 @@ type state struct {
 	SigningKey     string   `json:"signingKey"`
 	Services       []string `json:"services"`
 	Containers     []string `json:"containers"`
+	// Operator Credential：换发成功后 bootstrap token 被控制面永久退役，轮询只认
+	// 这张凭证。BootstrapToken 仍然保留在磁盘上，只用于控制面被回滚到不认识
+	// Operator Credential 的版本时回退——那种版本只认 bootstrap token。
+	CredentialToken     string    `json:"credentialToken,omitempty"`
+	CredentialIssuedAt  time.Time `json:"credentialIssuedAt,omitempty"`
+	CredentialExpiresAt time.Time `json:"credentialExpiresAt,omitempty"`
 	// HelperScope is the control-plane signed manifest the privileged helper
 	// verifies. It is persisted so a restart does not briefly fall back to an
 	// unsigned scope; the helper rejects it once it expires.
 	HelperScope *connector.SignedHelperScope `json:"helperScope,omitempty"`
+}
+
+func (s *state) credential() pairingclient.Credential {
+	return pairingclient.Credential{Token: s.CredentialToken, IssuedAt: s.CredentialIssuedAt, ExpiresAt: s.CredentialExpiresAt}
+}
+
+func (s *state) tokens() pairingclient.Tokens {
+	return pairingclient.Tokens{Credential: s.CredentialToken, Bootstrap: s.BootstrapToken}
+}
+
+// pollToken 返回换发端点使用的 token：换发后是 Operator Credential，兼容期
+// （控制面还没有换发端点）回落到 bootstrap token。
+func (s *state) pollToken() string {
+	if s.CredentialToken != "" {
+		return s.CredentialToken
+	}
+	return s.BootstrapToken
+}
+
+// ensureCredential 首次换发或按需轮换 Operator Credential，并把新凭证落盘。
+//
+// unsupported 记录控制面是否还没有换发端点：滚动升级期间新客户端连旧控制面会
+// 拿到 404/405，此时继续用 bootstrap token 轮询，而不是把它当成致命错误。
+func ensureCredential(ctx context.Context, controlURL, statePath string, current *state, unsupported *bool) error {
+	if *unsupported || !pairingclient.NeedsRotation(current.credential(), time.Now()) {
+		return nil
+	}
+	result, err := pairingclient.Exchange(ctx, nil, controlURL, current.PairingID, current.pollToken())
+	if err != nil {
+		if statusErr, ok := pairingclient.AsStatusError(err); ok && statusErr.Unsupported() {
+			*unsupported = true
+			log.Printf("control plane has no Operator Credential endpoint; continuing with the bootstrap token")
+			return nil
+		}
+		return err
+	}
+	current.CredentialToken = result.CredentialToken
+	current.CredentialIssuedAt = result.IssuedAt
+	current.CredentialExpiresAt = result.ExpiresAt
+	if result.TaskSigningKey != "" {
+		current.SigningKey = result.TaskSigningKey
+	}
+	if err := saveState(statePath, current); err != nil {
+		// 控制面已经退役 bootstrap token，凭证没落盘等于丢失：重启后只能重新配对。
+		return fmt.Errorf("persist operator credential: %w", err)
+	}
+	log.Printf("operator credential %s issued, expires %s", result.TokenPrefix, result.ExpiresAt.Format(time.RFC3339))
+	return nil
+}
+
+// logAuthFailure 对鉴权类失败做节流：Linux Connector 每秒轮询一次，不节流会把
+// journal 刷满。凭证被吊销后只能由管理员重新配对，日志必须说清楚这一点。
+func logAuthFailure(last *time.Time, what string, err error) {
+	statusErr, ok := pairingclient.AsStatusError(err)
+	if !ok || (!statusErr.Unauthorized() && !statusErr.Retired()) {
+		return
+	}
+	if time.Since(*last) < time.Minute {
+		return
+	}
+	*last = time.Now()
+	log.Printf("%s: %v; the pairing credential is no longer usable — re-pair this host from the Warden console", what, err)
 }
 
 func main() {
@@ -49,6 +118,12 @@ func main() {
 	}
 	if err != nil {
 		log.Fatal(err)
+	}
+	// 升级路径：旧版本留下的 state 只有 bootstrap token，启动时补做一次换发。
+	// 必须早于签名密钥解码——换发响应是换发后唯一一次下发 taskSigningKey 的地方。
+	unsupported := false
+	if err := ensureCredential(ctx, controlURL, statePath, current, &unsupported); err != nil {
+		log.Printf("operator credential: %v", err)
 	}
 	hostname, _ := os.Hostname()
 	machineID := readMachineID(hostname)
@@ -72,7 +147,7 @@ func main() {
 	capabilities = append(capabilities, "provider.write@v1")
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go monitorPairing(runCtx, cancel, controlURL, statePath, current, linuxRunner, scopeHolder)
+	go monitorPairing(runCtx, cancel, controlURL, statePath, current, linuxRunner, scopeHolder, &unsupported)
 	runtime := connector.NewTypedRuntime(controlURL, current.Name, current.Environment, version, "linux", key,
 		capabilities, runner)
 	// Integrations (e.g. Jenkins) are pulled from the control plane and
@@ -105,22 +180,35 @@ func (h *helperScopeHolder) set(scope *connector.SignedHelperScope) {
 }
 
 func monitorPairing(ctx context.Context, cancel context.CancelFunc, controlURL, statePath string, current *state,
-	linuxRunner *connector.LinuxRunner, scopeHolder *helperScopeHolder) {
+	linuxRunner *connector.LinuxRunner, scopeHolder *helperScopeHolder, unsupported *bool) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var lastAuthLog time.Time
+	fallbackLogged := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if err := ensureCredential(ctx, controlURL, statePath, current, unsupported); err != nil {
+				logAuthFailure(&lastAuthLog, "rotate operator credential", err)
+			}
 			var response struct {
 				Status      string                       `json:"status"`
 				Config      map[string]any               `json:"config"`
 				HelperScope *connector.SignedHelperScope `json:"helperScope"`
 			}
-			if request(ctx, http.MethodGet, controlURL+"/api/v1/operator/pairings/"+current.PairingID,
-				current.BootstrapToken, nil, &response) != nil {
+			usedFallback, err := current.tokens().Attempt(func(token string) error {
+				return request(ctx, http.MethodGet, controlURL+"/api/v1/operator/pairings/"+current.PairingID,
+					token, nil, &response)
+			})
+			if err != nil {
+				logAuthFailure(&lastAuthLog, "pairing status", err)
 				continue
+			}
+			if usedFallback && !fallbackLogged {
+				fallbackLogged = true
+				log.Printf("control plane rejected the Operator Credential but accepted the bootstrap token; it looks rolled back")
 			}
 			if response.Status != "DELETE_REQUESTED" {
 				services := stringSlice(response.Config["allowedServices"])
@@ -142,8 +230,11 @@ func monitorPairing(ctx context.Context, cancel context.CancelFunc, controlURL, 
 			if err := os.Remove(statePath); err != nil && !os.IsNotExist(err) {
 				continue
 			}
-			if err := request(ctx, http.MethodPost, controlURL+"/api/v1/operator/pairings/"+current.PairingID+"/deleted",
-				current.BootstrapToken, nil, nil); err != nil {
+			if _, err := current.tokens().Attempt(func(token string) error {
+				return request(ctx, http.MethodPost, controlURL+"/api/v1/operator/pairings/"+current.PairingID+"/deleted",
+					token, nil, nil)
+			}); err != nil {
+				logAuthFailure(&lastAuthLog, "confirm pairing deletion", err)
 				continue
 			}
 			log.Printf("Warden Linux connector credentials removed; run sudo warden-linux-uninstall")
@@ -231,7 +322,15 @@ func pair(ctx context.Context, controlURL, statePath string) (*state, error) {
 			if err := saveState(statePath, current); err != nil {
 				return nil, err
 			}
-			_ = request(ctx, http.MethodPost, controlURL+"/api/v1/operator/pairings/"+created.PairingID+"/ready", created.BootstrapToken, nil, nil)
+			// 换发失败不阻断启动：state 已落盘，monitorPairing 会按 NeedsRotation
+			// 继续重试，控制面不支持换发时则停留在 bootstrap token 兼容期。
+			unsupported := false
+			if err := ensureCredential(ctx, controlURL, statePath, current, &unsupported); err != nil {
+				log.Printf("operator credential: %v", err)
+			}
+			_, _ = current.tokens().Attempt(func(token string) error {
+				return request(ctx, http.MethodPost, controlURL+"/api/v1/operator/pairings/"+created.PairingID+"/ready", token, nil, nil)
+			})
 			return current, nil
 		}
 	}
@@ -280,7 +379,7 @@ func request(ctx context.Context, method, url, token string, input, output any) 
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("control plane returned %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return pairingclient.NewStatusError(resp.StatusCode, data)
 	}
 	if output != nil {
 		return json.NewDecoder(resp.Body).Decode(output)

@@ -32,13 +32,40 @@ const (
 )
 
 const (
+	// 幂等重放窗口：客户端在「收到换发响应」与「凭证写盘」之间崩溃时，用同一个
+	// token 重试能拿回同一张凭证。窗口只覆盖进程重启，不承担长期续期职责。
+	operatorCredentialReplayDefault = 5 * time.Minute
+	operatorCredentialReplayMin     = time.Minute
+	operatorCredentialReplayMax     = time.Hour
+)
+
+const (
 	pairingAuthBootstrap  = "bootstrap"
 	pairingAuthCredential = "operator_credential"
+)
+
+const (
+	credentialIssuedByBootstrap  = "bootstrap"
+	credentialIssuedByCredential = "operator_credential"
 )
 
 func hashOperatorCredentialToken(value string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(value)))
 	return hex.EncodeToString(sum[:])
+}
+
+// operatorCredentialReplayWindow 允许部署方收紧重放窗口。取值非法时回退默认值，
+// 与 TTL 同样的处理：一个拼错的环境变量不应该把现网换发流程打断。
+func operatorCredentialReplayWindow() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("WARDEN_OPERATOR_CREDENTIAL_REPLAY_WINDOW"))
+	if raw == "" {
+		return operatorCredentialReplayDefault
+	}
+	window, err := time.ParseDuration(raw)
+	if err != nil || window < operatorCredentialReplayMin || window > operatorCredentialReplayMax {
+		return operatorCredentialReplayDefault
+	}
+	return window
 }
 
 // operatorCredentialTTL 允许部署方收紧凭证寿命。取值非法时回退默认值而不是拒绝
@@ -118,8 +145,12 @@ func (h *Handler) authenticatePairing(ctx context.Context, pairingID, token stri
 	}
 	auth.authKind = pairingAuthCredential
 	// 轮询频率最高 1s/次（Linux Connector），last_used_at 只做分钟级刷新，避免每次
-	// 轮询都产生一条 UPDATE。排障所需的「最近使用时间」精度到分钟足够。
-	_, _ = h.pairingPool().Exec(ctx, `UPDATE operator_credentials SET last_used_at=now(), updated_at=now()
+	// 轮询产生一条 UPDATE。排障所需的「最近使用时间」精度到分钟足够。
+	//
+	// 首次使用同时清除重放密文：凭证已经落到客户端手里并被用起来了，重放窗口
+	// 立刻关闭，不给「凭旧 token 再取一次凭证」留口子。
+	_, _ = h.pairingPool().Exec(ctx, `UPDATE operator_credentials SET last_used_at=now(), updated_at=now(),
+		token_ciphertext=NULL, replay_until=NULL
 		WHERE id=$1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`, auth.credentialID)
 	return auth, nil
 }
@@ -152,7 +183,8 @@ func (h *Handler) authorizePairingRequest(w http.ResponseWriter, r *http.Request
 // 先吊销旧凭证再插入新凭证，配合 (pairing_id) WHERE status='ACTIVE' 的部分唯一索引，
 // 并发换发不会产生两个 ACTIVE 凭证。
 //
-// 明文 token 与 taskSigningKey 只在本次响应里返回，数据库只保存摘要。
+// 明文 token 与 taskSigningKey 只在本次响应里返回，数据库只保存摘要——外加重放
+// 窗口内的一份加密暂存，窗口到期或凭证被使用后即清除。
 func (h *Handler) ExchangeOperatorCredential(w http.ResponseWriter, r *http.Request) {
 	if h.pool == nil {
 		databaseUnavailable(w)
@@ -164,7 +196,22 @@ func (h *Handler) ExchangeOperatorCredential(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	ctx := r.Context()
-	auth, err := h.authenticatePairing(ctx, r.PathValue("id"), bearerToken(r))
+	pairingID := r.PathValue("id")
+	token := bearerToken(r)
+
+	// 幂等重放必须先于鉴权：重试时 bootstrap 已退役、上一张凭证已被轮换吊销，走
+	// 正常鉴权只会拿到 403/401，而客户端要的正是「把上次没落盘的那张再给我一次」。
+	replayed, err := h.replayOperatorCredential(ctx, pairingID, token)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "读取换发重放状态失败")
+		return
+	}
+	if replayed != nil {
+		jsonResp(w, http.StatusCreated, replayed)
+		return
+	}
+
+	auth, err := h.authenticatePairing(ctx, pairingID, token)
 	if err != nil {
 		if errors.Is(err, errInvalidPairingCredential) {
 			jsonError(w, http.StatusUnauthorized, "INVALID_PAIRING_TOKEN", "配对凭证无效")
@@ -195,6 +242,11 @@ func (h *Handler) ExchangeOperatorCredential(w http.ResponseWriter, r *http.Requ
 	if len(tokenPrefix) > 12 {
 		tokenPrefix = tokenPrefix[:12]
 	}
+	tokenCiphertext, err := h.credentialCipher.Encrypt([]byte(credentialToken))
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "CREDENTIAL_GENERATION_FAILED", "加密 Operator Credential 失败")
+		return
+	}
 	taskKey, err := h.credentialCipher.Decrypt(auth.encryptedKey)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "CREDENTIAL_DECRYPT_FAILED", "读取 Connector 凭证失败")
@@ -202,6 +254,7 @@ func (h *Handler) ExchangeOperatorCredential(w http.ResponseWriter, r *http.Requ
 	}
 	now := time.Now()
 	expiresAt := now.Add(operatorCredentialTTL())
+	replayUntil := now.Add(operatorCredentialReplayWindow())
 
 	tx, err := h.pairingPool().Begin(ctx)
 	if err != nil {
@@ -214,16 +267,31 @@ func (h *Handler) ExchangeOperatorCredential(w http.ResponseWriter, r *http.Requ
 		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "锁定配对失败")
 		return
 	}
-	revoked, err := tx.Exec(ctx, `UPDATE operator_credentials SET status='REVOKED', revoked_at=now(), updated_at=now()
+	// 记下被这次轮换吊销的上一张凭证：轮换后的重放只认它，更早被淘汰的凭证不能
+	// 借重放拿到当前凭证。
+	var rotatedFrom *string
+	if err := tx.QueryRow(ctx, `SELECT id FROM operator_credentials WHERE pairing_id=$1 AND status='ACTIVE' FOR UPDATE`,
+		auth.pairingID).Scan(&rotatedFrom); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "读取当前凭证失败")
+		return
+	}
+	revoked, err := tx.Exec(ctx, `UPDATE operator_credentials SET status='REVOKED', revoked_at=now(), updated_at=now(),
+		token_ciphertext=NULL, replay_until=NULL
 		WHERE pairing_id=$1 AND status='ACTIVE'`, auth.pairingID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "吊销旧凭证失败")
 		return
 	}
+	issuedBy := credentialIssuedByCredential
+	if auth.authKind == pairingAuthBootstrap {
+		issuedBy = credentialIssuedByBootstrap
+	}
 	var credentialID string
-	if err := tx.QueryRow(ctx, `INSERT INTO operator_credentials (pairing_id, token_hash, token_prefix, status, issued_at, expires_at)
-		VALUES ($1,$2,$3,'ACTIVE',$4,$5) RETURNING id`,
-		auth.pairingID, hashOperatorCredentialToken(credentialToken), tokenPrefix, now, expiresAt).Scan(&credentialID); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO operator_credentials
+		(pairing_id, token_hash, token_prefix, status, issued_at, expires_at, token_ciphertext, replay_until, issued_by, rotated_from)
+		VALUES ($1,$2,$3,'ACTIVE',$4,$5,$6,$7,$8,$9) RETURNING id`,
+		auth.pairingID, hashOperatorCredentialToken(credentialToken), tokenPrefix, now, expiresAt,
+		tokenCiphertext, replayUntil, issuedBy, rotatedFrom).Scan(&credentialID); err != nil {
 		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "写入 Operator Credential 失败")
 		return
 	}
@@ -243,10 +311,104 @@ func (h *Handler) ExchangeOperatorCredential(w http.ResponseWriter, r *http.Requ
 	jsonResp(w, http.StatusCreated, map[string]any{
 		"pairingId": auth.pairingID, "connectorId": *auth.connectorID,
 		"credentialId": credentialID, "credentialToken": credentialToken, "tokenPrefix": tokenPrefix,
-		"issuedAt": now, "expiresAt": expiresAt,
+		"issuedAt": now, "expiresAt": expiresAt, "replayed": false,
 		"taskSigningKey":    base64.RawStdEncoding.EncodeToString(taskKey),
 		"credentialWarning": "credentialToken 与 taskSigningKey 只返回本次；请写入受保护存储后立即从终端输出和历史记录中清除。",
 	})
+}
+
+// replayOperatorCredential 在幂等重放窗口内把同一张凭证原样再返回一次。
+//
+// 场景：客户端收到换发响应后、写盘前崩溃或写盘失败。此时控制面已经退役 bootstrap
+// （或已经吊销上一张凭证），正常鉴权只会返回 403/401，配对就彻底作废了。重放让
+// 客户端用同一个 token 重试时拿回同一张凭证——同一 credentialId、同一明文、同一
+// taskSigningKey——而不是再吊销一次。
+//
+// 重放只在凭证「从未被使用过」时开放，三道闸门同时生效：
+//  1. 凭证一旦被成功轮询，last_used_at 置位且密文立即清除；
+//  2. replay_until 到期后由本函数惰性清除密文；
+//  3. 授权按签发来源收紧：首次换发只认该 pairing 的 bootstrap token，轮换只认
+//     被这次轮换吊销的上一张凭证（rotated_from），更早被淘汰的凭证拿不到当前凭证。
+func (h *Handler) replayOperatorCredential(ctx context.Context, pairingID, token string) (map[string]any, error) {
+	token = strings.TrimSpace(token)
+	if pairingID == "" || token == "" {
+		return nil, nil
+	}
+	// 惰性清理：窗口到期的密文不再保留，重放随之关闭。
+	_, _ = h.pairingPool().Exec(ctx, `UPDATE operator_credentials SET token_ciphertext=NULL, replay_until=NULL
+		WHERE token_ciphertext IS NOT NULL AND replay_until <= now()`)
+
+	var credentialID, tokenPrefix, issuedBy string
+	var tokenCiphertext, taskKeyCiphertext []byte
+	var issuedAt, expiresAt time.Time
+	var connectorID, rotatedFrom *string
+	err := h.pairingPool().QueryRow(ctx, `SELECT c.id, c.token_prefix, c.token_ciphertext, c.issued_at, c.expires_at,
+		c.issued_by, c.rotated_from, p.task_key_ciphertext, p.connector_id
+		FROM operator_credentials c JOIN cluster_pairings p ON p.id=c.pairing_id
+		WHERE c.pairing_id=$1 AND c.status='ACTIVE' AND c.token_ciphertext IS NOT NULL
+			AND c.replay_until>now() AND c.last_used_at IS NULL AND c.expires_at>now()
+		ORDER BY c.issued_at DESC LIMIT 1`, pairingID).Scan(&credentialID, &tokenPrefix, &tokenCiphertext,
+		&issuedAt, &expiresAt, &issuedBy, &rotatedFrom, &taskKeyCiphertext, &connectorID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var authorized bool
+	switch issuedBy {
+	case credentialIssuedByBootstrap:
+		err = h.pairingPool().QueryRow(ctx, `SELECT true FROM cluster_pairings
+			WHERE id=$1 AND bootstrap_token_hash IN ($2,$3)`,
+			pairingID, hashBootstrapToken(token), hashLegacyBootstrapToken(token)).Scan(&authorized)
+	case credentialIssuedByCredential:
+		if rotatedFrom == nil {
+			return nil, nil
+		}
+		err = h.pairingPool().QueryRow(ctx, `SELECT true FROM operator_credentials WHERE id=$1 AND token_hash=$2`,
+			*rotatedFrom, hashOperatorCredentialToken(token)).Scan(&authorized)
+	default:
+		return nil, nil
+	}
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !authorized {
+		return nil, nil
+	}
+
+	credentialToken, err := h.credentialCipher.Decrypt(tokenCiphertext)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt replayed credential: %w", err)
+	}
+	taskKey, err := h.credentialCipher.Decrypt(taskKeyCiphertext)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt connector task key: %w", err)
+	}
+	if connectorID != nil {
+		tx, err := h.pairingPool().Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback(ctx)
+		if err := h.writeOperatorCredentialAudit(ctx, tx, "operator_credential.replayed", *connectorID, pairingID, credentialID, tokenPrefix, issuedBy, 0); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{
+		"pairingId": pairingID, "connectorId": connectorID,
+		"credentialId": credentialID, "credentialToken": string(credentialToken), "tokenPrefix": tokenPrefix,
+		"issuedAt": issuedAt, "expiresAt": expiresAt, "replayed": true,
+		"taskSigningKey":    base64.RawStdEncoding.EncodeToString(taskKey),
+		"credentialWarning": "credentialToken 与 taskSigningKey 只返回本次；请写入受保护存储后立即从终端输出和历史记录中清除。",
+	}, nil
 }
 
 // ListOperatorCredentials 返回配对名下的凭证元数据（不含明文与摘要），用于轮换排障。
@@ -265,7 +427,7 @@ func (h *Handler) ListOperatorCredentials(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "读取配对状态失败")
 		return
 	}
-	rows, err := h.pairingPool().Query(ctx, `SELECT id, token_prefix, status, issued_at, expires_at, last_used_at, revoked_at
+	rows, err := h.pairingPool().Query(ctx, `SELECT id, token_prefix, status, issued_at, expires_at, last_used_at, revoked_at, replay_until
 		FROM operator_credentials WHERE pairing_id=$1 ORDER BY issued_at DESC LIMIT 20`, auth.pairingID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "DB_ERROR", "读取 Operator Credential 失败")
@@ -276,14 +438,15 @@ func (h *Handler) ListOperatorCredentials(w http.ResponseWriter, r *http.Request
 	for rows.Next() {
 		var id, prefix, status string
 		var issuedAt, expiresAt time.Time
-		var lastUsedAt, revokedAt *time.Time
-		if err := rows.Scan(&id, &prefix, &status, &issuedAt, &expiresAt, &lastUsedAt, &revokedAt); err != nil {
+		var lastUsedAt, revokedAt, replayUntil *time.Time
+		if err := rows.Scan(&id, &prefix, &status, &issuedAt, &expiresAt, &lastUsedAt, &revokedAt, &replayUntil); err != nil {
 			jsonError(w, http.StatusInternalServerError, "DB_ERROR", "读取 Operator Credential 失败")
 			return
 		}
 		items = append(items, map[string]any{
 			"id": id, "tokenPrefix": prefix, "status": status,
 			"issuedAt": issuedAt, "expiresAt": expiresAt, "lastUsedAt": lastUsedAt, "revokedAt": revokedAt,
+			"replayUntil": replayUntil,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -323,7 +486,10 @@ func (h *Handler) RevokeOperatorCredential(w http.ResponseWriter, r *http.Reques
 	}
 	defer tx.Rollback(ctx)
 	var pairingID, tokenPrefix string
-	err = tx.QueryRow(ctx, `UPDATE operator_credentials SET status='REVOKED', revoked_at=now(), updated_at=now()
+	// 吊销同时清除重放密文：管理员吊销是失陷凭证的收敛手段，不能留下一条
+	// 「吊销后还能把凭证再取一次」的路径。
+	err = tx.QueryRow(ctx, `UPDATE operator_credentials SET status='REVOKED', revoked_at=now(), updated_at=now(),
+		token_ciphertext=NULL, replay_until=NULL
 		WHERE id=$1 AND status='ACTIVE' AND pairing_id IN (SELECT id FROM cluster_pairings WHERE connector_id=$2)
 		RETURNING pairing_id, token_prefix`, credentialID, connectorID).Scan(&pairingID, &tokenPrefix)
 	if err != nil {

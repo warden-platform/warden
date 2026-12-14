@@ -75,9 +75,23 @@ func TestOperatorCredentialExchangeRetiresBootstrapToken(t *testing.T) {
 		t.Fatalf("stored token hash %q is not the sha256 digest of the issued token", stored)
 	}
 
-	// The bootstrap token must not be able to exchange a second time.
+	// 幂等重放：窗口内用同一个 bootstrap token 重试，必须拿回同一张凭证，而不是
+	// 403——客户端写盘前崩溃时，这是唯一能救回配对的路径。
+	code, replayed := exchangeCredential(t, mux, pairingID, bootstrapToken)
+	if code != http.StatusCreated {
+		t.Fatalf("replay within the window returned %d", code)
+	}
+	if replayed["replayed"] != true || replayed["credentialToken"] != credentialToken ||
+		replayed["credentialId"] != issued["credentialId"] {
+		t.Fatalf("replay did not return the same credential: %+v", replayed)
+	}
+
+	// 凭证一旦被使用，重放立刻关闭，bootstrap token 永久退役。
+	if resp := doPairingRequest(t, mux, http.MethodGet, "/api/v1/operator/pairings/"+pairingID, credentialToken, ""); resp.Code != http.StatusOK {
+		t.Fatalf("credential poll returned %d: %s", resp.Code, resp.Body.String())
+	}
 	if code, _ := exchangeCredential(t, mux, pairingID, bootstrapToken); code != http.StatusForbidden {
-		t.Fatalf("second bootstrap exchange returned %d, want 403", code)
+		t.Fatalf("bootstrap exchange after the credential was used returned %d, want 403", code)
 	}
 }
 
@@ -110,7 +124,16 @@ func TestOperatorCredentialRotationRevokesPreviousCredential(t *testing.T) {
 		t.Fatalf("after rotation active=%d revoked=%d, want 1/1", active, revoked)
 	}
 
-	// The rotated-out token must no longer authenticate anything.
+	// 轮换后的重放：被吊销的上一张凭证在窗口内能取回新凭证，客户端写盘失败时
+	// 不至于把配对作废。
+	code, replay := exchangeCredential(t, mux, pairingID, firstToken)
+	if code != http.StatusCreated || replay["replayed"] != true || replay["credentialToken"] != secondToken {
+		t.Fatalf("rotation replay returned %d %+v", code, replay)
+	}
+	// 新凭证被使用后重放关闭，被轮换掉的旧凭证彻底失效。
+	if resp := doPairingRequest(t, mux, http.MethodGet, "/api/v1/operator/pairings/"+pairingID, secondToken, ""); resp.Code != http.StatusOK {
+		t.Fatalf("credential poll returned %d: %s", resp.Code, resp.Body.String())
+	}
 	if code, _ := exchangeCredential(t, mux, pairingID, firstToken); code != http.StatusUnauthorized {
 		t.Fatalf("revoked credential exchange returned %d, want 401", code)
 	}
@@ -426,5 +449,132 @@ func TestMarkPairingDeletedAcceptsOperatorCredential(t *testing.T) {
 	}
 	if bootstrapHash != hashBootstrapToken(bootstrapToken) {
 		t.Fatal("delete confirm rewrote the bootstrap token hash")
+	}
+}
+
+// 重放窗口到期后密文必须被清除，bootstrap token 回到 403。
+func TestOperatorCredentialReplayStopsAfterWindowExpires(t *testing.T) {
+	pool := newTestDatabasePool(t)
+	handler, mux := newTestDatabaseHandler(t, pool)
+	pairingID, bootstrapToken := seedLinuxPairing(t, handler, pool, []string{"api.service"}, nil, "machine-a")
+
+	code, _ := exchangeCredential(t, mux, pairingID, bootstrapToken)
+	if code != http.StatusCreated {
+		t.Fatalf("exchange returned %d", code)
+	}
+	if _, err := pool.Exec(context.Background(), `UPDATE operator_credentials SET replay_until=now()-interval '1 second' WHERE pairing_id=$1`, pairingID); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := exchangeCredential(t, mux, pairingID, bootstrapToken); code != http.StatusForbidden {
+		t.Fatalf("replay after the window expired returned %d, want 403", code)
+	}
+	var ciphertext []byte
+	if err := pool.QueryRow(context.Background(), `SELECT token_ciphertext FROM operator_credentials WHERE pairing_id=$1 AND status='ACTIVE'`, pairingID).Scan(&ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	if ciphertext != nil {
+		t.Fatal("expired replay material was not cleared")
+	}
+}
+
+// 更早被轮换淘汰的凭证不能借重放拿到当前凭证：只有 rotated_from 指向的那一张可以。
+func TestOperatorCredentialReplayRejectsSupersededCredential(t *testing.T) {
+	pool := newTestDatabasePool(t)
+	handler, mux := newTestDatabaseHandler(t, pool)
+	pairingID, bootstrapToken := seedLinuxPairing(t, handler, pool, []string{"api.service"}, nil, "machine-a")
+
+	_, first := exchangeCredential(t, mux, pairingID, bootstrapToken)
+	firstToken := first["credentialToken"].(string)
+	_, second := exchangeCredential(t, mux, pairingID, firstToken)
+	secondToken := second["credentialToken"].(string)
+	_, third := exchangeCredential(t, mux, pairingID, secondToken)
+	thirdToken := third["credentialToken"].(string)
+
+	if code, _ := exchangeCredential(t, mux, pairingID, firstToken); code != http.StatusUnauthorized {
+		t.Fatalf("superseded credential replay returned %d, want 401", code)
+	}
+	code, replay := exchangeCredential(t, mux, pairingID, secondToken)
+	if code != http.StatusCreated || replay["replayed"] != true || replay["credentialToken"] != thirdToken {
+		t.Fatalf("immediately previous credential replay returned %d %+v", code, replay)
+	}
+}
+
+// 重放暂存的是密文，不是明文；且必须能被控制面密钥解回原 token。
+func TestOperatorCredentialReplayStoresEncryptedTokenOnly(t *testing.T) {
+	pool := newTestDatabasePool(t)
+	handler, mux := newTestDatabaseHandler(t, pool)
+	pairingID, bootstrapToken := seedLinuxPairing(t, handler, pool, []string{"api.service"}, nil, "machine-a")
+
+	_, issued := exchangeCredential(t, mux, pairingID, bootstrapToken)
+	credentialToken := issued["credentialToken"].(string)
+
+	var ciphertext []byte
+	var issuedBy string
+	if err := pool.QueryRow(context.Background(), `SELECT token_ciphertext, issued_by FROM operator_credentials
+		WHERE pairing_id=$1 AND status='ACTIVE'`, pairingID).Scan(&ciphertext, &issuedBy); err != nil {
+		t.Fatal(err)
+	}
+	if len(ciphertext) == 0 {
+		t.Fatal("replay material was not stored")
+	}
+	if strings.Contains(string(ciphertext), credentialToken) {
+		t.Fatal("replay material contains the plaintext token")
+	}
+	plaintext, err := handler.credentialCipher.Decrypt(ciphertext)
+	if err != nil {
+		t.Fatalf("replay material does not decrypt: %v", err)
+	}
+	if string(plaintext) != credentialToken {
+		t.Fatal("replay material does not decrypt to the issued token")
+	}
+	if issuedBy != credentialIssuedByBootstrap {
+		t.Fatalf("issued_by = %q, want %q", issuedBy, credentialIssuedByBootstrap)
+	}
+}
+
+// 管理员吊销必须同时清掉重放材料：吊销是失陷凭证的收敛手段，不能留后门。
+func TestOperatorCredentialRevokeClearsReplayMaterial(t *testing.T) {
+	pool := newTestDatabasePool(t)
+	handler, mux := newTestDatabaseHandler(t, pool)
+	pairingID, bootstrapToken := seedLinuxPairing(t, handler, pool, []string{"api.service"}, nil, "machine-a")
+
+	_, issued := exchangeCredential(t, mux, pairingID, bootstrapToken)
+	credentialID := issued["credentialId"].(string)
+	var connectorID string
+	if err := pool.QueryRow(context.Background(), `SELECT connector_id FROM cluster_pairings WHERE id=$1`, pairingID).Scan(&connectorID); err != nil {
+		t.Fatal(err)
+	}
+	if resp := doAdminRequest(t, mux, http.MethodDelete, "/api/v1/connectors/"+connectorID+"/operator-credentials/"+credentialID, ""); resp.Code != http.StatusOK {
+		t.Fatalf("revoke returned %d", resp.Code)
+	}
+	var ciphertext []byte
+	var replayUntil *time.Time
+	if err := pool.QueryRow(context.Background(), `SELECT token_ciphertext, replay_until FROM operator_credentials WHERE id=$1`,
+		credentialID).Scan(&ciphertext, &replayUntil); err != nil {
+		t.Fatal(err)
+	}
+	if ciphertext != nil || replayUntil != nil {
+		t.Fatal("revocation left replay material behind")
+	}
+	// 吊销后重放与换发都必须失败，且不得回退到已退役的 bootstrap token。
+	if code, _ := exchangeCredential(t, mux, pairingID, bootstrapToken); code != http.StatusForbidden {
+		t.Fatalf("bootstrap exchange after revoke returned %d, want 403", code)
+	}
+}
+
+func TestOperatorCredentialReplayWindowIsBounded(t *testing.T) {
+	t.Setenv("WARDEN_OPERATOR_CREDENTIAL_REPLAY_WINDOW", "")
+	if window := operatorCredentialReplayWindow(); window != operatorCredentialReplayDefault {
+		t.Fatalf("unset window resolved to %s", window)
+	}
+	for _, raw := range []string{"not-a-duration", "10s", "48h"} {
+		t.Setenv("WARDEN_OPERATOR_CREDENTIAL_REPLAY_WINDOW", raw)
+		if window := operatorCredentialReplayWindow(); window != operatorCredentialReplayDefault {
+			t.Fatalf("invalid window %q resolved to %s instead of the default", raw, window)
+		}
+	}
+	t.Setenv("WARDEN_OPERATOR_CREDENTIAL_REPLAY_WINDOW", "90s")
+	if window := operatorCredentialReplayWindow(); window != 90*time.Second {
+		t.Fatalf("valid window resolved to %s", window)
 	}
 }
